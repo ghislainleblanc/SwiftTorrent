@@ -16,6 +16,8 @@ struct ContentView: View {
                     Text("Files download to Downloads. Seeding stops automatically at a 1:1 ratio.")
                 } actions: {
                     Button("Add Torrent…") { choosingFile = true }
+                        .buttonStyle(AddTorrentButtonStyle())
+                        .controlSize(.large)
                         .disabled(!store.isReady)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -26,7 +28,12 @@ struct ContentView: View {
                 .listStyle(.inset)
             }
 
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             TransferFooter(count: store.transfers.count)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+                .padding(.top, 8)
         }
         .background(dropTargeted ? Color.accentColor.opacity(0.12) : Color.clear)
         .dropDestination(for: URL.self) { urls, _ in
@@ -72,7 +79,7 @@ private struct TransferFooter: View {
         .font(.caption)
         .foregroundStyle(.secondary)
         .padding()
-        .background(.bar)
+        .modifier(StatusGlassModifier())
     }
 }
 
@@ -138,5 +145,29 @@ private struct TransferRow: View {
         .font(.caption)
         .monospacedDigit()
         .padding(.vertical, 10)
+    }
+}
+
+private struct AddTorrentButtonStyle: PrimitiveButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        if #available(macOS 26.0, *) {
+            Button(configuration)
+                .buttonStyle(.glassProminent)
+        } else {
+            Button(configuration)
+                .buttonStyle(.borderedProminent)
+        }
+    }
+}
+
+private struct StatusGlassModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content
+                .glassEffect(.regular, in: .rect(cornerRadius: 16))
+        } else {
+            content
+                .background(.bar, in: RoundedRectangle(cornerRadius: 16))
+        }
     }
 }
