@@ -14,6 +14,7 @@
     { "kind": "folder", "path": "SwiftTorrent", "target-membership": [ "SwiftTorrent" ] },
     { "kind": "folder", "path": "SwiftTorrentTests", "target-membership": [ "SwiftTorrentTests" ] },
     { "kind": "folder", "path": "SwiftTorrentUITests", "target-membership": [ "SwiftTorrentUITests" ] },
+    { "path": "Info.plist" },
     {
       "kind": "group",
       "name": "Products",
@@ -36,6 +37,7 @@
         "resources",
       ],
       "build-settings": {
+        "ARCHS": "arm64",
         "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
         "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME": "AccentColor",
         "CODE_SIGN_STYLE": "Automatic",
@@ -70,6 +72,7 @@
           "$(inherited)",
           "\"$(SRCROOT)/Vendor/include\"",
         ],
+        "INFOPLIST_FILE": "Info.plist",
         "INFOPLIST_KEY_NSHumanReadableCopyright": "",
         "LD_RUNPATH_SEARCH_PATHS": [
           "$(inherited)",
@@ -97,8 +100,9 @@
         "SWIFT_DEFAULT_ACTOR_ISOLATION": "nonisolated",
         "SWIFT_EMIT_LOC_STRINGS": "YES",
         "SWIFT_OBJC_BRIDGING_HEADER": "SwiftTorrent/SwiftTorrent-Bridging-Header.h",
+        "SWIFT_STRICT_CONCURRENCY": "complete",
         "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY": "YES",
-        "SWIFT_VERSION": "5.0",
+        "SWIFT_VERSION": "6.0",
       },
     }, {
       "name": "SwiftTorrentTests",
@@ -115,6 +119,7 @@
         "resources",
       ],
       "build-settings": {
+        "ARCHS": "arm64",
         "BUNDLE_LOADER": "$(TEST_HOST)",
         "CODE_SIGN_STYLE": "Automatic",
         "CURRENT_PROJECT_VERSION": "1",
@@ -146,6 +151,7 @@
         "resources",
       ],
       "build-settings": {
+        "ARCHS": "arm64",
         "CODE_SIGN_STYLE": "Automatic",
         "CURRENT_PROJECT_VERSION": "1",
         "DEVELOPMENT_TEAM": "9Y789C28ZZ",

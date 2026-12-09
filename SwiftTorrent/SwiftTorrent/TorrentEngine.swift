@@ -22,6 +22,7 @@ struct TransferRecord: Codable, Identifiable, Sendable {
     var ratioStopped: Bool
     var downloaded: Int64 = 0
     var uploaded: Int64 = 0
+    var magnetURL: URL?
 }
 
 enum TransferFailure: LocalizedError {
@@ -100,7 +101,9 @@ actor LibtorrentEngine: TorrentEngine {
 
         for record in records {
             do {
-                _ = try bridge.add(Data(contentsOf: metadata(record.id)),
+                let source = try record.magnetURL.map { Data($0.absoluteString.utf8) }
+                    ?? Data(contentsOf: metadata(record.id))
+                _ = try bridge.add(source,
                     destination: record.destination.path, resumePath: resume(record.id).path,
                     paused: record.paused || record.ratioStopped,
                     uploaded: record.uploaded, downloaded: record.downloaded)
@@ -115,17 +118,22 @@ actor LibtorrentEngine: TorrentEngine {
 
     func add(_ url: URL) throws {
         guard !stopped else { return }
-        guard url.isFileURL, url.pathExtension.lowercased() == "torrent" else {
+        let isMagnet = url.scheme?.lowercased() == "magnet"
+        guard isMagnet || (url.isFileURL && url.pathExtension.lowercased() == "torrent") else {
             throw TransferFailure.invalidFile
         }
 
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
 
-        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard size > 0, size <= 16 * 1024 * 1024 else { throw TransferFailure.invalidFile }
-
-        let data = try Data(contentsOf: url)
+        let data: Data
+        if isMagnet {
+            data = Data(url.absoluteString.utf8)
+        } else {
+            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard size > 0, size <= 16 * 1024 * 1024 else { throw TransferFailure.invalidFile }
+            data = try Data(contentsOf: url)
+        }
         let id = try bridge.inspect(data)
         guard !records.contains(where: { $0.id == id }) else { throw TransferFailure.duplicate }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -138,10 +146,11 @@ actor LibtorrentEngine: TorrentEngine {
 
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
         do {
-            try data.write(to: metadata(id), options: .atomic)
+            if !isMagnet { try data.write(to: metadata(id), options: .atomic) }
             _ = try bridge.add(data, destination: destination.path,
                 resumePath: resume(id).path, paused: true, uploaded: 0, downloaded: 0)
-            records.append(TransferRecord(id: id, destination: destination, paused: false, ratioStopped: false))
+            records.append(TransferRecord(id: id, destination: destination, paused: false, ratioStopped: false,
+                magnetURL: isMagnet ? url : nil))
             try save()
             bridge.setPaused(false, identifier: id)
         } catch {

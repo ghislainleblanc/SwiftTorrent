@@ -9,6 +9,7 @@
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/hex.hpp>
 #include <libtorrent/load_torrent.hpp>
+#include <libtorrent/magnet_uri.hpp>
 #include <map>
 #include <thread>
 
@@ -24,13 +25,16 @@ static NSString *string(const std::string &value) {
     return [[NSString alloc] initWithBytes:value.data() length:value.size() encoding:NSUTF8StringEncoding] ?: @"Unknown";
 }
 
-static std::string identifier(const lt::torrent_info &info) {
-    auto hash = info.info_hashes();
+static std::string identifier(const lt::add_torrent_params &params) {
+    auto hash = params.ti ? params.ti->info_hashes() : params.info_hashes;
     return hash.has_v2() ? lt::aux::to_hex({hash.v2.data(), hash.v2.size()})
         : lt::aux::to_hex({hash.v1.data(), hash.v1.size()});
 }
 
 static lt::add_torrent_params parse(NSData *data) {
+    // Magnet sources are UTF-8 URLs; file sources are bencoded metadata.
+    std::string source((const char *)data.bytes, data.length);
+    if (source.rfind("magnet:", 0) == 0) return lt::parse_magnet_uri(source);
     auto params = lt::load_torrent_buffer(lt::span<const char>((const char *)data.bytes, data.length));
     auto info = params.ti;
     // Payload paths must remain regular files beneath the destination.
@@ -73,7 +77,7 @@ static void report(NSError **error, const std::exception &exception) {
 }
 
 - (NSString *)inspect:(NSData *)metadata error:(NSError **)error {
-    try { return string(identifier(*parse(metadata).ti)); }
+    try { return string(identifier(parse(metadata))); }
     catch (const std::exception &e) { report(error, e); return nil; }
 }
 
@@ -81,19 +85,20 @@ static void report(NSError **error, const std::exception &exception) {
     try {
         auto params = parse(metadata);
         auto info = params.ti;
-        auto key = identifier(*info);
+        auto key = identifier(params);
+        auto hashes = info ? info->info_hashes() : params.info_hashes;
         if (_transfers.count(key)) throw std::runtime_error("This torrent is already in your list.");
 
         NSData *resume = [NSData dataWithContentsOfFile:resumePath];
         if (resume) {
             lt::error_code ec;
             auto restored = lt::read_resume_data(lt::span<const char>((const char *)resume.bytes, resume.length), ec);
-            if (!ec && restored.info_hashes == info->info_hashes()) params = std::move(restored);
+            if (!ec && restored.info_hashes == hashes) params = std::move(restored);
         }
 
         params.total_uploaded = std::max(params.total_uploaded, uploaded);
         params.total_downloaded = std::max(params.total_downloaded, downloaded);
-        params.ti = info;
+        if (info) params.ti = info;
         params.save_path = destination.UTF8String;
         params.flags &= ~lt::torrent_flags::auto_managed;
         params.flags |= lt::torrent_flags::paused | lt::torrent_flags::duplicate_is_error;
@@ -142,7 +147,7 @@ static void report(NSError **error, const std::exception &exception) {
         NSString *state = transfer.ratioStopped ? @"Complete — ratio reached"
             : s.errc ? @"Error" : paused ? @"Paused" : s.is_seeding ? @"Seeding"
             : s.state == lt::torrent_status::checking_files || s.state == lt::torrent_status::checking_resume_data
-                ? @"Checking" : @"Downloading";
+                ? @"Checking" : !s.has_metadata ? @"Fetching metadata" : @"Downloading";
         [rows addObject:@{@"id":string(key), @"name":string(s.name), @"progress":@(s.progress),
             @"downloaded":@(s.all_time_download), @"uploaded":@(s.all_time_upload),
             @"downloadRate":@(s.download_payload_rate), @"uploadRate":@(s.upload_payload_rate),

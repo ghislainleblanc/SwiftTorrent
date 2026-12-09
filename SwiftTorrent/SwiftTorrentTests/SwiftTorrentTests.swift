@@ -31,6 +31,39 @@ struct SwiftTorrentTests {
         Issue.record("Updates stopped after an error")
     }
 
+    @Test func magnetImportsAndRestoresWithoutMetadata() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = directory.appendingPathComponent("state")
+        let downloads = directory.appendingPathComponent("downloads")
+        try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let magnet = try #require(URL(string:
+            "magnet:?xt=urn:btih:0123456789012345678901234567890123456789&dn=Example"))
+        let engine = LibtorrentEngine(root: root, downloads: downloads, localOnly: true)
+        try await engine.restore()
+        try await engine.add(magnet)
+        let rows = try await engine.snapshots()
+        let row = try #require(rows.first)
+        #expect(rows.count == 1)
+        #expect(row.id == "0123456789012345678901234567890123456789")
+        do {
+            try await engine.add(magnet)
+            Issue.record("Duplicate magnet accepted")
+        } catch { #expect(error is TransferFailure) }
+        try await engine.setPaused(true, id: row.id)
+        try await engine.shutdown()
+
+        let restored = LibtorrentEngine(root: root, downloads: downloads, localOnly: true)
+        try await restored.restore()
+        let restoredRows = try await restored.snapshots()
+        #expect(restoredRows.count == 1)
+        #expect(restoredRows.first?.id == row.id)
+        #expect(restoredRows.first?.paused == true)
+        let invalid = try #require(URL(string: "magnet:?dn=MissingHash"))
+        await #expect(throws: (any Error).self) { try await restored.add(invalid) }
+        try await restored.shutdown()
+    }
+
     @Test func recordRoundTrip() throws {
         let record = TransferRecord(id: "hash", destination: URL(fileURLWithPath: "/tmp/Downloads"),
             paused: true, ratioStopped: true)

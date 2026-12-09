@@ -27,6 +27,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateTask = Task { await store.run() }
     }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        Task { await store.open(urls) }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminating else { return .terminateLater }
 
@@ -49,7 +53,7 @@ struct SwiftTorrentApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     var body: some Scene {
-        WindowGroup {
+        Window("SwiftTorrent", id: "main") {
             ContentView(store: delegate.store)
         }
         .defaultSize(width: 820, height: 540)

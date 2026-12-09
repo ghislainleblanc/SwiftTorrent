@@ -8,6 +8,7 @@ final class TransferStore {
     private(set) var isReady = false
 
     private let engine: any TorrentEngine
+    private var pendingOpenURLs: [URL] = []
 
     init(engine: any TorrentEngine) { self.engine = engine }
 
@@ -16,6 +17,11 @@ final class TransferStore {
         catch { errorMessage = error.localizedDescription }
 
         isReady = true
+
+        // Finder can deliver files before saved transfers have finished restoring.
+        let urls = pendingOpenURLs
+        pendingOpenURLs.removeAll()
+        if !urls.isEmpty { await add(urls) }
 
         for await update in engine.updates() {
             switch update {
@@ -28,6 +34,15 @@ final class TransferStore {
     func refresh() async {
         do { transfers = try await engine.snapshots() }
         catch { errorMessage = error.localizedDescription }
+    }
+
+    func open(_ urls: [URL]) async {
+        guard isReady else {
+            pendingOpenURLs.append(contentsOf: urls)
+            return
+        }
+
+        await add(urls)
     }
 
     func add(_ urls: [URL]) async {
