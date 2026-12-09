@@ -73,6 +73,8 @@
           "\"$(SRCROOT)/Vendor/include\"",
         ],
         "INFOPLIST_FILE": "Info.plist",
+        "INFOPLIST_KEY_CFBundleDisplayName": "Swift Torrent",
+        "INFOPLIST_KEY_LSApplicationCategoryType": "public.app-category.utilities",
         "INFOPLIST_KEY_NSHumanReadableCopyright": "",
         "LD_RUNPATH_SEARCH_PATHS": [
           "$(inherited)",
@@ -231,6 +233,7 @@
     "SWIFT_ACTIVE_COMPILATION_CONDITIONS[config=Debug]": "DEBUG $(inherited)",
     "SWIFT_COMPILATION_MODE[config=Release]": "wholemodule",
     "SWIFT_OPTIMIZATION_LEVEL[config=Debug]": "-Onone",
+    "SWIFT_VERSION": "6.0",
   },
   "last-upgrade": "27.2",
   "last-swift-update": "27.2",
