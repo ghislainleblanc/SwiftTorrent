@@ -26,6 +26,7 @@ struct TransferRecord: Codable, Identifiable, Sendable {
 
 enum TransferFailure: LocalizedError {
     case invalidFile, duplicate
+
     var errorDescription: String? {
         switch self {
         case .invalidFile: "Choose a readable .torrent file smaller than 16 MB."
@@ -51,12 +52,15 @@ extension TorrentEngine {
                 while !Task.isCancelled {
                     do { continuation.yield(.success(try await snapshots())) }
                     catch { continuation.yield(.failure(error)) }
+
                     // A checkpoint error must not stop polling and ratio enforcement.
                     do { try await Task.sleep(for: .seconds(1)) }
                     catch { break }
                 }
+
                 continuation.finish()
             }
+
             continuation.onTermination = { _ in task.cancel() }
         }
     }
@@ -78,7 +82,9 @@ actor LibtorrentEngine: TorrentEngine {
     }
 
     private var manifest: URL { root.appendingPathComponent("transfers.json") }
+
     private func metadata(_ id: String) -> URL { root.appendingPathComponent(id + ".torrent") }
+
     private func resume(_ id: String) -> URL { root.appendingPathComponent(id + ".resume") }
 
     private func save() throws {
@@ -88,8 +94,10 @@ actor LibtorrentEngine: TorrentEngine {
     func restore() throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         guard FileManager.default.fileExists(atPath: manifest.path) else { return }
+
         records = try JSONDecoder().decode([TransferRecord].self, from: Data(contentsOf: manifest))
         var failures: [String] = []
+
         for record in records {
             do {
                 _ = try bridge.add(Data(contentsOf: metadata(record.id)),
@@ -98,6 +106,7 @@ actor LibtorrentEngine: TorrentEngine {
                     uploaded: record.uploaded, downloaded: record.downloaded)
             } catch { failures.append(error.localizedDescription) }
         }
+
         if !failures.isEmpty {
             throw NSError(domain: "SwiftTorrent", code: 1,
                 userInfo: [NSLocalizedDescriptionKey: failures.joined(separator: "\n")])
@@ -109,19 +118,24 @@ actor LibtorrentEngine: TorrentEngine {
         guard url.isFileURL, url.pathExtension.lowercased() == "torrent" else {
             throw TransferFailure.invalidFile
         }
+
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
+
         let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         guard size > 0, size <= 16 * 1024 * 1024 else { throw TransferFailure.invalidFile }
+
         let data = try Data(contentsOf: url)
         let id = try bridge.inspect(data)
         guard !records.contains(where: { $0.id == id }) else { throw TransferFailure.duplicate }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
         // An exclusively created folder protects existing Downloads contents.
         var destination = downloads.appendingPathComponent("Torrent-" + String(id.prefix(12)))
         while FileManager.default.fileExists(atPath: destination.path) {
             destination = downloads.appendingPathComponent("Torrent-" + UUID().uuidString)
         }
+
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
         do {
             try data.write(to: metadata(id), options: .atomic)
@@ -140,33 +154,41 @@ actor LibtorrentEngine: TorrentEngine {
 
     func snapshots() throws -> [TransferSnapshot] {
         guard !stopped else { return [] }
+
         var values = try JSONDecoder().decode([TransferSnapshot].self, from: bridge.snapshots())
         var policyChanged = false
+
         for index in values.indices {
             guard let recordIndex = records.firstIndex(where: { $0.id == values[index].id }) else { continue }
+
             if records[recordIndex].ratioStopped {
                 values[index].ratioStopped = true
                 values[index].status = "Complete — ratio reached"
             }
+
             policyChanged = policyChanged || records[recordIndex].ratioStopped != values[index].ratioStopped
             records[recordIndex].ratioStopped = values[index].ratioStopped
             records[recordIndex].downloaded = values[index].downloaded
             records[recordIndex].uploaded = values[index].uploaded
         }
+
         tick += 1
         if tick % 10 == 0 || policyChanged {
             try save()
             bridge.checkpoint()
         }
+
         return values
     }
 
     func setPaused(_ paused: Bool, id: String) throws {
         guard let index = records.firstIndex(where: { $0.id == id }),
               !records[index].ratioStopped else { return }
+
         let previous = records[index].paused
         records[index].paused = paused
         do { try save() } catch { records[index].paused = previous; throw error }
+
         bridge.setPaused(paused, identifier: id)
         bridge.checkpoint()
     }
@@ -175,6 +197,7 @@ actor LibtorrentEngine: TorrentEngine {
         let previous = records
         records.removeAll { $0.id == id }
         do { try save() } catch { records = previous; throw error }
+
         bridge.remove(id)
         try? FileManager.default.removeItem(at: metadata(id))
         try? FileManager.default.removeItem(at: resume(id))
@@ -186,6 +209,7 @@ actor LibtorrentEngine: TorrentEngine {
 
     func shutdown() throws {
         guard !stopped else { return }
+
         _ = try snapshots()
         try save()
         stopped = true

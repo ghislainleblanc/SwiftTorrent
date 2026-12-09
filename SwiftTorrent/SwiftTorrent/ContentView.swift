@@ -25,6 +25,7 @@ struct ContentView: View {
                 }
                 .listStyle(.inset)
             }
+
             TransferFooter(count: store.transfers.count)
         }
         .background(dropTargeted ? Color.accentColor.opacity(0.12) : Color.clear)
@@ -59,6 +60,7 @@ struct ContentView: View {
 
 private struct TransferFooter: View {
     let count: Int
+
     var body: some View {
         HStack {
             Text("\(count) transfers")
@@ -93,6 +95,7 @@ private struct TransferRow: View {
                 }
                 .labelStyle(.iconOnly)
                 .disabled(transfer.ratioStopped)
+
                 Menu {
                     Button("Reveal in Finder", systemImage: "folder") {
                         Task {
@@ -101,6 +104,7 @@ private struct TransferRow: View {
                             }
                         }
                     }
+
                     Button("Remove Transfer", systemImage: "minus.circle") {
                         Task { await store.remove(transfer.id) }
                     }
@@ -110,6 +114,7 @@ private struct TransferRow: View {
                 .fixedSize()
                 .accessibilityLabel("Transfer actions")
             }
+
             ProgressView(value: min(max(transfer.progress, 0), 1))
                 .accessibilityLabel("Download progress")
             HStack {
@@ -125,6 +130,7 @@ private struct TransferRow: View {
                 Spacer()
                 Text("Ratio \(transfer.downloaded > 0 ? Double(transfer.uploaded) / Double(transfer.downloaded) : 0, format: .number.precision(.fractionLength(2))) / 1.00")
             }
+
             if !transfer.error.isEmpty {
                 Text(transfer.error).foregroundStyle(.red)
             }

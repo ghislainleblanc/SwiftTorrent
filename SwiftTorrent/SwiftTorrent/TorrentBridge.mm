@@ -13,19 +13,23 @@
 #include <thread>
 
 namespace lt = libtorrent;
+
 struct Transfer {
     lt::torrent_handle handle;
     std::string resumePath;
     bool ratioStopped = false;
 };
+
 static NSString *string(const std::string &value) {
     return [[NSString alloc] initWithBytes:value.data() length:value.size() encoding:NSUTF8StringEncoding] ?: @"Unknown";
 }
+
 static std::string identifier(const lt::torrent_info &info) {
     auto hash = info.info_hashes();
     return hash.has_v2() ? lt::aux::to_hex({hash.v2.data(), hash.v2.size()})
         : lt::aux::to_hex({hash.v1.data(), hash.v1.size()});
 }
+
 static lt::add_torrent_params parse(NSData *data) {
     auto params = lt::load_torrent_buffer(lt::span<const char>((const char *)data.bytes, data.length));
     auto info = params.ti;
@@ -37,6 +41,7 @@ static lt::add_torrent_params parse(NSData *data) {
     }
     return params;
 }
+
 static void report(NSError **error, const std::exception &exception) {
     if (error) *error = [NSError errorWithDomain:@"SwiftTorrent" code:1
         userInfo:@{NSLocalizedDescriptionKey: string(exception.what())}];
@@ -46,10 +51,13 @@ static void report(NSError **error, const std::exception &exception) {
     std::unique_ptr<lt::session> _session;
     std::map<std::string, Transfer> _transfers;
 }
+
 + (BOOL)shouldStopComplete:(BOOL)complete uploaded:(int64_t)uploaded downloaded:(int64_t)downloaded {
     return complete && downloaded > 0 && uploaded >= downloaded;
 }
+
 - (instancetype)init { return [self initWithLocalOnly:NO]; }
+
 - (instancetype)initWithLocalOnly:(BOOL)localOnly {
     if ((self = [super init])) {
         lt::settings_pack settings;
@@ -63,43 +71,52 @@ static void report(NSError **error, const std::exception &exception) {
     }
     return self;
 }
+
 - (NSString *)inspect:(NSData *)metadata error:(NSError **)error {
     try { return string(identifier(*parse(metadata).ti)); }
     catch (const std::exception &e) { report(error, e); return nil; }
 }
+
 - (NSString *)add:(NSData *)metadata destination:(NSString *)destination resumePath:(NSString *)resumePath paused:(BOOL)paused uploaded:(int64_t)uploaded downloaded:(int64_t)downloaded error:(NSError **)error {
     try {
         auto params = parse(metadata);
         auto info = params.ti;
         auto key = identifier(*info);
         if (_transfers.count(key)) throw std::runtime_error("This torrent is already in your list.");
+
         NSData *resume = [NSData dataWithContentsOfFile:resumePath];
         if (resume) {
             lt::error_code ec;
             auto restored = lt::read_resume_data(lt::span<const char>((const char *)resume.bytes, resume.length), ec);
             if (!ec && restored.info_hashes == info->info_hashes()) params = std::move(restored);
         }
+
         params.total_uploaded = std::max(params.total_uploaded, uploaded);
         params.total_downloaded = std::max(params.total_downloaded, downloaded);
         params.ti = info;
         params.save_path = destination.UTF8String;
         params.flags &= ~lt::torrent_flags::auto_managed;
         params.flags |= lt::torrent_flags::paused | lt::torrent_flags::duplicate_is_error;
+
         auto handle = _session->add_torrent(params);
         auto status = handle.status();
         bool reached = [TorrentBridge shouldStopComplete:status.is_seeding uploaded:status.all_time_upload downloaded:status.all_time_download];
         _transfers.emplace(key, Transfer{handle, resumePath.UTF8String, reached});
         if (!paused && !reached) handle.resume();
+
         return string(key);
     } catch (const std::exception &e) { report(error, e); return nil; }
 }
+
 - (void)drainAlerts {
     std::vector<lt::alert *> alerts;
     _session->pop_alerts(&alerts);
+
     for (auto *alert : alerts) {
         if (auto *saved = lt::alert_cast<lt::save_resume_data_alert>(alert)) {
             for (auto &[key, transfer] : _transfers) {
                 if (transfer.handle != saved->handle) continue;
+
                 auto bytes = lt::write_resume_data_buf(saved->params);
                 NSData *data = [NSData dataWithBytes:bytes.data() length:bytes.size()];
                 [data writeToFile:string(transfer.resumePath) atomically:YES];
@@ -107,17 +124,20 @@ static void report(NSError **error, const std::exception &exception) {
         }
     }
 }
+
 - (NSData *)snapshots {
     [self drainAlerts];
     NSMutableArray *rows = [NSMutableArray array];
     for (auto &[key, transfer] : _transfers) {
         auto s = transfer.handle.status();
+
         // Enforce a stop rather than libtorrent's queue-priority ratio setting.
         if (!transfer.ratioStopped && [TorrentBridge shouldStopComplete:s.is_seeding uploaded:s.all_time_upload downloaded:s.all_time_download]) {
             transfer.ratioStopped = true;
             transfer.handle.unset_flags(lt::torrent_flags::auto_managed);
             transfer.handle.pause();
         }
+
         BOOL paused = bool(s.flags & lt::torrent_flags::paused);
         NSString *state = transfer.ratioStopped ? @"Complete — ratio reached"
             : s.errc ? @"Error" : paused ? @"Paused" : s.is_seeding ? @"Seeding"
@@ -129,40 +149,50 @@ static void report(NSError **error, const std::exception &exception) {
             @"total":@(s.total_wanted), @"status":state, @"paused":@(paused),
             @"ratioStopped":@(transfer.ratioStopped), @"error":s.errc ? string(s.errc.message()) : @""}];
     }
+
     return [NSJSONSerialization dataWithJSONObject:rows options:0 error:nil];
 }
+
 - (void)setPaused:(BOOL)paused identifier:(NSString *)identifier {
     auto it = _transfers.find(identifier.UTF8String);
     if (it == _transfers.end() || it->second.ratioStopped) return;
     if (paused) it->second.handle.pause(); else it->second.handle.resume();
 }
+
 - (void)remove:(NSString *)identifier {
     auto it = _transfers.find(identifier.UTF8String);
     if (it == _transfers.end()) return;
     _session->remove_torrent(it->second.handle);
     _transfers.erase(it);
 }
+
 #if DEBUG
 // Used only by the isolated local integration fixture.
+
 - (void)connectLocalPeer:(NSString *)identifier port:(int)port {
     auto it = _transfers.find(identifier.UTF8String);
     if (it != _transfers.end())
         it->second.handle.connect_peer(lt::tcp::endpoint(lt::make_address("127.0.0.1"), port));
 }
 #endif
+
 - (void)checkpoint {
     for (auto &[key, transfer] : _transfers)
         transfer.handle.save_resume_data(lt::torrent_handle::save_info_dict);
     [self drainAlerts];
 }
+
 - (void)shutdown {
     _session->pause();
     [self checkpoint];
+
     // Give disk workers time to deliver their final resume data before termination.
     for (int i = 0; i < 20; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         [self drainAlerts];
     }
+
     _session.reset();
 }
+
 @end

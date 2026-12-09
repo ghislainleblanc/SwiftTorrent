@@ -12,11 +12,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let support = files.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("SwiftTorrent", isDirectory: true)
         let downloads = files.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+
         #if DEBUG
         let engine = AppTestConfiguration.engine() ?? LibtorrentEngine(root: support, downloads: downloads)
         #else
         let engine = LibtorrentEngine(root: support, downloads: downloads)
         #endif
+
         store = TransferStore(engine: engine)
         super.init()
     }
@@ -27,12 +29,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminating else { return .terminateLater }
+
         terminating = true
         updateTask?.cancel()
+
         Task {
             await store.shutdown()
             sender.reply(toApplicationShouldTerminate: true)
         }
+
         return .terminateLater
     }
 

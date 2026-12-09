@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
+
 NS_ASSUME_NONNULL_BEGIN
+
 @interface TorrentBridge : NSObject
 - (instancetype)initWithLocalOnly:(BOOL)localOnly;
 + (BOOL)shouldStopComplete:(BOOL)complete uploaded:(int64_t)uploaded downloaded:(int64_t)downloaded;
@@ -11,4 +13,5 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)checkpoint;
 - (void)shutdown;
 @end
+
 NS_ASSUME_NONNULL_END
