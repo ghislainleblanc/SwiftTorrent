@@ -1,24 +1,136 @@
-//
-//  ContentView.swift
-//  SwiftTorrent
-//
-//  Created by Ghislain Leblanc on 2026-12-09.
-//
-
 import SwiftUI
+import UniformTypeIdentifiers
+import AppKit
 
 struct ContentView: View {
+    @Bindable var store: TransferStore
+    @State private var choosingFile = false
+    @State private var dropTargeted = false
+
     var body: some View {
-        VStack {
-            Image(systemName: "globe")
-                .imageScale(.large)
-                .foregroundStyle(.tint)
-            Text("Hello, world!")
+        VStack(spacing: 0) {
+            if store.transfers.isEmpty {
+                ContentUnavailableView {
+                    Label("Drop a torrent to begin", systemImage: "arrow.down.document")
+                } description: {
+                    Text("Files download to Downloads. Seeding stops automatically at a 1:1 ratio.")
+                } actions: {
+                    Button("Add Torrent…") { choosingFile = true }
+                        .disabled(!store.isReady)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(store.transfers) { transfer in
+                    TransferRow(transfer: transfer, store: store)
+                }
+                .listStyle(.inset)
+            }
+            TransferFooter(count: store.transfers.count)
         }
-        .padding()
+        .background(dropTargeted ? Color.accentColor.opacity(0.12) : Color.clear)
+        .dropDestination(for: URL.self) { urls, _ in
+            guard store.isReady else { return false }
+            Task { await store.add(urls) }
+            return !urls.isEmpty
+        } isTargeted: { dropTargeted = $0 }
+        .fileImporter(isPresented: $choosingFile,
+            allowedContentTypes: [UTType(filenameExtension: "torrent") ?? .data],
+            allowsMultipleSelection: true) { result in
+                switch result {
+                case .success(let urls): Task { await store.add(urls) }
+                case .failure(let error): store.errorMessage = error.localizedDescription
+                }
+            }
+        .alert("Transfer Problem", isPresented: Binding(
+            get: { store.errorMessage != nil },
+            set: { if !$0 { store.errorMessage = nil } }
+        )) {
+            Button("OK") { store.errorMessage = nil }
+        } message: { Text(store.errorMessage ?? "") }
+        .toolbar {
+            Button("Add Torrent", systemImage: "plus") { choosingFile = true }
+                .keyboardShortcut("o")
+                .disabled(!store.isReady)
+        }
+        .navigationTitle("SwiftTorrent")
+        .frame(minWidth: 680, minHeight: 420)
     }
 }
 
-#Preview {
-    ContentView()
+private struct TransferFooter: View {
+    let count: Int
+    var body: some View {
+        HStack {
+            Text("\(count) transfers")
+            Spacer()
+            Label("Downloads", systemImage: "folder")
+            Text("•")
+            Text("Seed limit 1:1").accessibilityIdentifier("seedLimit")
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding()
+        .background(.bar)
+    }
+}
+
+private struct TransferRow: View {
+    let transfer: TransferSnapshot
+    let store: TransferStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Image(systemName: transfer.ratioStopped ? "checkmark.circle.fill" : "arrow.down.circle")
+                    .foregroundStyle(transfer.ratioStopped ? Color.green : Color.accentColor)
+                    .accessibilityHidden(true)
+                Text(transfer.name).font(.headline).lineLimit(2)
+                Spacer()
+                Text(transfer.status).font(.caption).foregroundStyle(.secondary)
+                Button(transfer.paused ? "Resume" : "Pause",
+                    systemImage: transfer.paused ? "play.fill" : "pause.fill") {
+                    Task { await store.toggle(transfer) }
+                }
+                .labelStyle(.iconOnly)
+                .disabled(transfer.ratioStopped)
+                Menu {
+                    Button("Reveal in Finder", systemImage: "folder") {
+                        Task {
+                            if let url = await store.destination(transfer.id) {
+                                NSWorkspace.shared.activateFileViewerSelecting([url])
+                            }
+                        }
+                    }
+                    Button("Remove Transfer", systemImage: "minus.circle") {
+                        Task { await store.remove(transfer.id) }
+                    }
+                    Text("Downloaded files will be kept.")
+                } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityLabel("Transfer actions")
+            }
+            ProgressView(value: min(max(transfer.progress, 0), 1))
+                .accessibilityLabel("Download progress")
+            HStack {
+                Text(transfer.total.formatted(.byteCount(style: .file)))
+                Text(transfer.progress, format: .percent.precision(.fractionLength(1)))
+                Spacer()
+                Label("\(transfer.downloadRate.formatted(.byteCount(style: .file)))/s", systemImage: "arrow.down")
+                Label("\(transfer.uploadRate.formatted(.byteCount(style: .file)))/s", systemImage: "arrow.up")
+            }
+            HStack {
+                Text("Downloaded \(transfer.downloaded.formatted(.byteCount(style: .file)))")
+                Text("Uploaded \(transfer.uploaded.formatted(.byteCount(style: .file)))")
+                Spacer()
+                Text("Ratio \(transfer.downloaded > 0 ? Double(transfer.uploaded) / Double(transfer.downloaded) : 0, format: .number.precision(.fractionLength(2))) / 1.00")
+            }
+            if !transfer.error.isEmpty {
+                Text(transfer.error).foregroundStyle(.red)
+            }
+        }
+        .font(.caption)
+        .monospacedDigit()
+        .padding(.vertical, 10)
+    }
 }

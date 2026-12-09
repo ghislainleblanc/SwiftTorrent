@@ -1,0 +1,82 @@
+#import "TorrentBridge.h"
+#include <libtorrent/session.hpp>
+#include <libtorrent/create_torrent.hpp>
+#include <libtorrent/load_torrent.hpp>
+#include <libtorrent/bencode.hpp>
+#include <libtorrent/torrent_handle.hpp>
+#include <libtorrent/torrent_status.hpp>
+#include <fstream>
+#include <thread>
+
+@interface TorrentBridge (IntegrationTesting)
+- (void)connectLocalPeer:(NSString *)identifier port:(int)port;
+@end
+
+int main() {
+    @autoreleasepool {
+        namespace lt = libtorrent;
+        NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        NSFileManager *files = NSFileManager.defaultManager;
+        NSString *seed = [root stringByAppendingPathComponent:@"seed"];
+        NSString *download = [root stringByAppendingPathComponent:@"download"];
+        [files createDirectoryAtPath:seed withIntermediateDirectories:YES attributes:nil error:nil];
+        [files createDirectoryAtPath:download withIntermediateDirectories:YES attributes:nil error:nil];
+        std::string payload(65536, 'x');
+        std::ofstream out([[seed stringByAppendingPathComponent:@"fixture.bin"] UTF8String], std::ios::binary);
+        out.write(payload.data(), payload.size());
+        out.close();
+        lt::create_torrent torrent({lt::create_file_entry("fixture.bin", payload.size())}, 16384);
+        torrent.set_priv(true);
+        lt::set_piece_hashes(torrent, seed.UTF8String);
+        std::vector<char> encoded;
+        lt::bencode(std::back_inserter(encoded), torrent.generate());
+        lt::settings_pack settings;
+        settings.set_str(lt::settings_pack::listen_interfaces, "127.0.0.1:0");
+        settings.set_bool(lt::settings_pack::enable_dht, false);
+        settings.set_bool(lt::settings_pack::enable_lsd, false);
+        settings.set_bool(lt::settings_pack::enable_upnp, false);
+        settings.set_bool(lt::settings_pack::enable_natpmp, false);
+        lt::session session(settings);
+        auto params = lt::load_torrent_buffer(encoded);
+        params.save_path = seed.UTF8String;
+        params.flags &= ~(lt::torrent_flags::paused | lt::torrent_flags::auto_managed);
+        auto handle = session.add_torrent(params);
+        for (int i = 0; i < 100 && !handle.status().is_seeding; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        TorrentBridge *bridge = [[TorrentBridge alloc] initWithLocalOnly:YES];
+        NSError *error = nil;
+        NSString *identifier = [bridge add:[NSData dataWithBytes:encoded.data() length:encoded.size()]
+            destination:download resumePath:[root stringByAppendingPathComponent:@"resume"]
+            paused:NO uploaded:0 downloaded:0 error:&error];
+        bool complete = false;
+        for (int i = 0; identifier && i < 200; ++i) {
+            if (i % 10 == 0) [bridge connectLocalPeer:identifier port:session.listen_port()];
+            NSArray *rows = [NSJSONSerialization JSONObjectWithData:bridge.snapshots options:0 error:nil];
+            if ([rows.firstObject[@"progress"] doubleValue] >= 1) { complete = true; break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        NSData *actual = [NSData dataWithContentsOfFile:[download stringByAppendingPathComponent:@"fixture.bin"]];
+        NSData *expected = [NSData dataWithBytes:payload.data() length:payload.size()];
+        bool passed = complete && [actual isEqualToData:expected];
+        [bridge shutdown];
+        // A verified download restored at 1:1 must pause even without resume data.
+        bridge = [[TorrentBridge alloc] initWithLocalOnly:YES];
+        identifier = [bridge add:[NSData dataWithBytes:encoded.data() length:encoded.size()]
+            destination:download resumePath:[root stringByAppendingPathComponent:@"missing-resume"]
+            paused:NO uploaded:65536 downloaded:65536 error:&error];
+        bool ratioStopped = false;
+        for (int i = 0; identifier && i < 100; ++i) {
+            NSArray *rows = [NSJSONSerialization JSONObjectWithData:bridge.snapshots options:0 error:nil];
+            if ([rows.firstObject[@"ratioStopped"] boolValue]) { ratioStopped = true; break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        [bridge setPaused:NO identifier:identifier];
+        NSArray *stoppedRows = [NSJSONSerialization JSONObjectWithData:bridge.snapshots options:0 error:nil];
+        passed = passed && ratioStopped && [stoppedRows.firstObject[@"ratioStopped"] boolValue];
+        [bridge shutdown];
+        [files removeItemAtPath:root error:nil];
+        if (!passed) { NSLog(@"Local transfer failed: %@", error); return 1; }
+        NSLog(@"Local transfer passed: 65,536 bytes verified; 1:1 stop enforced after recheck.");
+    }
+    return 0;
+}

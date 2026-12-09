@@ -1,17 +1,52 @@
-//
-//  SwiftTorrentApp.swift
-//  SwiftTorrent
-//
-//  Created by Ghislain Leblanc on 2026-12-09.
-//
-
 import SwiftUI
+import AppKit
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let store: TransferStore
+    private var updateTask: Task<Void, Never>?
+    private var terminating = false
+
+    override init() {
+        let files = FileManager.default
+        let support = files.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("SwiftTorrent", isDirectory: true)
+        let downloads = files.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+        #if DEBUG
+        let engine = AppTestConfiguration.engine() ?? LibtorrentEngine(root: support, downloads: downloads)
+        #else
+        let engine = LibtorrentEngine(root: support, downloads: downloads)
+        #endif
+        store = TransferStore(engine: engine)
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        updateTask = Task { await store.run() }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !terminating else { return .terminateLater }
+        terminating = true
+        updateTask?.cancel()
+        Task {
+            await store.shutdown()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+}
 
 @main
 struct SwiftTorrentApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ContentView(store: delegate.store)
         }
+        .defaultSize(width: 820, height: 540)
     }
 }

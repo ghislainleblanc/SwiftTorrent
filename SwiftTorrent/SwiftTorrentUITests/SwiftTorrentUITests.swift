@@ -1,43 +1,53 @@
-//
-//  SwiftTorrentUITests.swift
-//  SwiftTorrentUITests
-//
-//  Created by Ghislain Leblanc on 2026-12-09.
-//
-
 import XCTest
+import XCUIAutomation
 
 final class SwiftTorrentUITests: XCTestCase {
-
-    override func setUpWithError() throws {
-        // Put setup code here. This method is called before the invocation of each test method in the class.
-
-        // In UI tests it is usually best to stop immediately when a failure occurs.
+    @MainActor
+    func testImportInterface() throws {
         continueAfterFailure = false
-
-        // In UI tests it’s important to set the initial state - such as interface orientation - required for your tests before they run. The setUp method is a good place to do this.
-    }
-
-    override func tearDownWithError() throws {
-        // Put teardown code here. This method is called after the invocation of each test method in the class.
-    }
-
-    @MainActor
-    func testExample() throws {
-        // UI tests must launch the application that they test.
         let app = XCUIApplication()
+        app.launchArguments = ["-ApplePersistenceIgnoreState", "YES", "-SwiftTorrentUITesting", "YES"]
         app.launch()
-
-        // Use XCTAssert and related functions to verify your tests produce the correct results.
-        // XCUIAutomation Documentation
-        // https://developer.apple.com/documentation/xcuiautomation
+        let add = app.buttons["Add Torrent"]
+        XCTAssertTrue(add.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["seedLimit"].waitForExistence(timeout: 5), app.debugDescription)
+        add.click()
+        XCTAssertTrue(app.dialogs.firstMatch.waitForExistence(timeout: 5)
+            || app.sheets.firstMatch.waitForExistence(timeout: 5))
+        app.typeKey(.escape, modifierFlags: [])
     }
 
     @MainActor
-    func testLaunchPerformance() throws {
-        // This measures how long it takes to launch your application.
-        measure(metrics: [XCTApplicationLaunchMetric()]) {
-            XCUIApplication().launch()
-        }
+    func testImportsTorrentAndPauses() throws {
+        continueAfterFailure = false
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".torrent")
+        var metadata = Data("d4:infod6:lengthi1e4:name8:test.txt12:piece lengthi16384e6:pieces20:".utf8)
+        metadata.append(Data(repeating: 0, count: 20))
+        metadata.append(Data("ee".utf8))
+        try metadata.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let app = XCUIApplication()
+        app.launchArguments = ["-ApplePersistenceIgnoreState", "YES", "-SwiftTorrentUITesting", "YES"]
+        app.launch()
+        let add = app.buttons["Add Torrent"]
+        XCTAssertTrue(add.waitForExistence(timeout: 10))
+        add.click()
+        app.typeKey("g", modifierFlags: [.command, .shift])
+        let pathField = app.textFields["PathTextField"]
+        XCTAssertTrue(pathField.waitForExistence(timeout: 5), app.debugDescription)
+        app.activate()
+        pathField.click()
+        app.typeKey("a", modifierFlags: .command)
+        pathField.typeText(file.path)
+        app.typeKey(.return, modifierFlags: [])
+        XCTAssertTrue(app.sheets["GoToWindow"].waitForNonExistence(timeout: 5), app.debugDescription)
+        let open = app.buttons["Open"].firstMatch
+        XCTAssertTrue(open.waitForExistence(timeout: 3))
+        open.click()
+        XCTAssertTrue(app.staticTexts["test.txt"].waitForExistence(timeout: 10), app.debugDescription)
+        let pause = app.buttons["Pause"].firstMatch
+        XCTAssertTrue(pause.waitForExistence(timeout: 5))
+        pause.click()
+        XCTAssertTrue(app.buttons["Resume"].firstMatch.waitForExistence(timeout: 5))
     }
 }
