@@ -121,12 +121,12 @@ struct SwiftTorrentTests {
         let restoredRows = try await restored.snapshots()
         #expect(restoredRows.count == 1)
         #expect(restoredRows.first?.paused == true)
-        try await restored.remove(transfer.id)
+        try await restored.remove(transfer.id, deleteFiles: false)
         #expect(FileManager.default.fileExists(atPath: destination.path))
         try metadata.write(to: file)
         try await restored.add(file)
-        let secondDestination = await restored.destination(for: transfer.id)
-        #expect(secondDestination?.path != destination.path)
+        let secondDestination = try #require(await restored.destination(for: transfer.id))
+        #expect(secondDestination.path != destination.path)
         try await restored.shutdown()
         let active = LibtorrentEngine(root: root, downloads: downloads, localOnly: true)
         try await active.restore()
@@ -147,6 +147,18 @@ struct SwiftTorrentTests {
         #expect(stoppedRows.first?.paused == true)
         try await stopped.setPaused(false, id: transfer.id)
         #expect(try await stopped.snapshots().first?.paused == true)
+
+        let payload = secondDestination.appendingPathComponent("test.txt")
+        try Data([0]).write(to: payload)
+        let store = await TransferStore(engine: stopped)
+        await store.remove(transfer.id, deleteFiles: true)
+        #expect(try await stopped.snapshots().isEmpty)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while FileManager.default.fileExists(atPath: payload.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(!FileManager.default.fileExists(atPath: payload.path))
+        #expect(FileManager.default.fileExists(atPath: file.path))
         try await stopped.shutdown()
     }
 
@@ -188,7 +200,7 @@ private actor FakeEngine: TorrentEngine {
         rows[0].paused = paused
         rows[0].status = paused ? "Paused" : "Downloading"
     }
-    func remove(_ id: String) { rows.removeAll { $0.id == id } }
+    func remove(_ id: String, deleteFiles: Bool) { rows.removeAll { $0.id == id } }
     func destination(for id: String) -> URL? { nil }
     func shutdown() {}
 }

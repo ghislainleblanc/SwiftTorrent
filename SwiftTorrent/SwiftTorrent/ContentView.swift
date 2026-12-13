@@ -86,6 +86,7 @@ private struct TransferFooter: View {
 private struct TransferRow: View {
     let transfer: TransferSnapshot
     let store: TransferStore
+    @State private var confirmingDeletion = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -115,7 +116,10 @@ private struct TransferRow: View {
                     Button("Remove Transfer", systemImage: "minus.circle") {
                         Task { await store.remove(transfer.id) }
                     }
-                    Text("Downloaded files will be kept.")
+
+                    Button("Remove and Delete Files…", systemImage: "trash", role: .destructive) {
+                        confirmingDeletion = true
+                    }
                 } label: { Image(systemName: "ellipsis.circle") }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
@@ -145,6 +149,14 @@ private struct TransferRow: View {
         .font(.caption)
         .monospacedDigit()
         .padding(.vertical, 10)
+        .alert("Delete downloaded files?", isPresented: $confirmingDeletion) {
+            Button("Cancel", role: .cancel) {}
+            Button("Remove and Delete Files", role: .destructive) {
+                Task { await store.remove(transfer.id, deleteFiles: true) }
+            }
+        } message: {
+            Text("This removes “\(transfer.name)” from the list and permanently deletes its downloaded files.")
+        }
     }
 }
 

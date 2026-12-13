@@ -54,6 +54,7 @@ static void report(NSError **error, const std::exception &exception) {
 @implementation TorrentBridge {
     std::unique_ptr<lt::session> _session;
     std::map<std::string, Transfer> _transfers;
+    NSMutableArray<NSString *> *_deletionFailures;
 }
 
 + (BOOL)shouldStopComplete:(BOOL)complete uploaded:(int64_t)uploaded downloaded:(int64_t)downloaded {
@@ -64,6 +65,7 @@ static void report(NSError **error, const std::exception &exception) {
 
 - (instancetype)initWithLocalOnly:(BOOL)localOnly {
     if ((self = [super init])) {
+        _deletionFailures = [NSMutableArray array];
         lt::settings_pack settings;
         settings.set_int(lt::settings_pack::alert_mask, lt::alert_category::error | lt::alert_category::storage | lt::alert_category::status);
         settings.set_str(lt::settings_pack::listen_interfaces, localOnly ? "127.0.0.1:0" : "0.0.0.0:6881,[::]:6881");
@@ -126,6 +128,9 @@ static void report(NSError **error, const std::exception &exception) {
                 NSData *data = [NSData dataWithBytes:bytes.data() length:bytes.size()];
                 [data writeToFile:string(transfer.resumePath) atomically:YES];
             }
+        } else if (auto *failed = lt::alert_cast<lt::torrent_delete_failed_alert>(alert)) {
+            // An empty error means there was no storage, as with a magnet awaiting metadata.
+            if (failed->error) [_deletionFailures addObject:string(failed->error.message())];
         }
     }
 }
@@ -164,11 +169,18 @@ static void report(NSError **error, const std::exception &exception) {
     if (paused) it->second.handle.pause(); else it->second.handle.resume();
 }
 
-- (void)remove:(NSString *)identifier {
+- (void)remove:(NSString *)identifier deleteFiles:(BOOL)deleteFiles {
     auto it = _transfers.find(identifier.UTF8String);
     if (it == _transfers.end()) return;
-    _session->remove_torrent(it->second.handle);
+    _session->remove_torrent(it->second.handle, deleteFiles ? lt::session::delete_files : lt::remove_flags_t{});
     _transfers.erase(it);
+}
+
+- (NSString *)takeDeletionFailures {
+    if (_deletionFailures.count == 0) return nil;
+    NSString *failures = [_deletionFailures componentsJoinedByString:@"\n"];
+    [_deletionFailures removeAllObjects];
+    return failures;
 }
 
 #if DEBUG

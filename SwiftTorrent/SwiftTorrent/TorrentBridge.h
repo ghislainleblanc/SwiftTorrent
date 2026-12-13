@@ -9,7 +9,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSString *)add:(NSData *)metadata destination:(NSString *)destination resumePath:(NSString *)resumePath paused:(BOOL)paused uploaded:(int64_t)uploaded downloaded:(int64_t)downloaded error:(NSError **)error;
 - (NSData *)snapshots;
 - (void)setPaused:(BOOL)paused identifier:(NSString *)identifier;
-- (void)remove:(NSString *)identifier;
+- (void)remove:(NSString *)identifier deleteFiles:(BOOL)deleteFiles;
+- (nullable NSString *)takeDeletionFailures;
 - (void)checkpoint;
 - (void)shutdown;
 @end

@@ -27,11 +27,13 @@ struct TransferRecord: Codable, Identifiable, Sendable {
 
 enum TransferFailure: LocalizedError {
     case invalidFile, duplicate
+    case deletionFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .invalidFile: "Choose a readable .torrent file smaller than 16 MB."
         case .duplicate: "This torrent is already in your list."
+        case .deletionFailed(let reason): "SwiftTorrent couldn’t finish deleting the torrent’s files.\n\(reason)"
         }
     }
 }
@@ -41,18 +43,24 @@ protocol TorrentEngine: Sendable {
     func add(_ url: URL) async throws
     func snapshots() async throws -> [TransferSnapshot]
     func setPaused(_ paused: Bool, id: String) async throws
-    func remove(_ id: String) async throws
+    func remove(_ id: String, deleteFiles: Bool) async throws
+    func takeDeletionFailure() async -> TransferFailure?
     func destination(for id: String) async -> URL?
     func shutdown() async throws
 }
 
 extension TorrentEngine {
+    func takeDeletionFailure() async -> TransferFailure? { nil }
+
     func updates() -> AsyncStream<Result<[TransferSnapshot], Error>> {
         AsyncStream { continuation in
             let task = Task {
                 while !Task.isCancelled {
                     do { continuation.yield(.success(try await snapshots())) }
                     catch { continuation.yield(.failure(error)) }
+                    if let failure = await takeDeletionFailure() {
+                        continuation.yield(.failure(failure))
+                    }
 
                     // A checkpoint error must not stop polling and ratio enforcement.
                     do { try await Task.sleep(for: .seconds(1)) }
@@ -154,7 +162,7 @@ actor LibtorrentEngine: TorrentEngine {
             try save()
             bridge.setPaused(false, identifier: id)
         } catch {
-            bridge.remove(id)
+            bridge.remove(id, deleteFiles: false)
             records.removeAll { $0.id == id }
             try? FileManager.default.removeItem(at: destination)
             throw error
@@ -186,7 +194,6 @@ actor LibtorrentEngine: TorrentEngine {
             try save()
             bridge.checkpoint()
         }
-
         return values
     }
 
@@ -202,14 +209,19 @@ actor LibtorrentEngine: TorrentEngine {
         bridge.checkpoint()
     }
 
-    func remove(_ id: String) throws {
+    func remove(_ id: String, deleteFiles: Bool) throws {
+        guard !stopped, let index = records.firstIndex(where: { $0.id == id }) else { return }
         let previous = records
-        records.removeAll { $0.id == id }
+        records.remove(at: index)
         do { try save() } catch { records = previous; throw error }
 
-        bridge.remove(id)
+        bridge.remove(id, deleteFiles: deleteFiles)
         try? FileManager.default.removeItem(at: metadata(id))
         try? FileManager.default.removeItem(at: resume(id))
+    }
+
+    func takeDeletionFailure() async -> TransferFailure? {
+        bridge.takeDeletionFailures().map(TransferFailure.deletionFailed)
     }
 
     func destination(for id: String) -> URL? {

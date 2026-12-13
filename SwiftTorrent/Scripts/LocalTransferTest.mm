@@ -55,10 +55,13 @@ int main() {
             if ([rows.firstObject[@"progress"] doubleValue] >= 1) { complete = true; break; }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
-        NSData *actual = [NSData dataWithContentsOfFile:[download stringByAppendingPathComponent:@"fixture.bin"]];
+        NSString *downloadedFile = [download stringByAppendingPathComponent:@"fixture.bin"];
+        NSData *actual = [NSData dataWithContentsOfFile:downloadedFile];
         NSData *expected = [NSData dataWithBytes:payload.data() length:payload.size()];
         bool passed = complete && [actual isEqualToData:expected];
+        if (identifier) [bridge remove:identifier deleteFiles:NO];
         [bridge shutdown];
+        passed = passed && [[NSData dataWithContentsOfFile:downloadedFile] isEqualToData:expected];
         // A verified download restored at 1:1 must pause even without resume data.
         bridge = [[TorrentBridge alloc] initWithLocalOnly:YES];
         identifier = [bridge add:[NSData dataWithBytes:encoded.data() length:encoded.size()]
@@ -73,10 +76,19 @@ int main() {
         [bridge setPaused:NO identifier:identifier];
         NSArray *stoppedRows = [NSJSONSerialization JSONObjectWithData:bridge.snapshots options:0 error:nil];
         passed = passed && ratioStopped && [stoppedRows.firstObject[@"ratioStopped"] boolValue];
+
+        NSString *unrelated = [download stringByAppendingPathComponent:@"keep.txt"];
+        BOOL wroteUnrelatedFile = [expected writeToFile:unrelated atomically:YES];
+        if (identifier) [bridge remove:identifier deleteFiles:YES];
+        for (int i = 0; i < 100 && [files fileExistsAtPath:downloadedFile]; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        NSArray *removedRows = [NSJSONSerialization JSONObjectWithData:bridge.snapshots options:0 error:nil];
+        passed = passed && wroteUnrelatedFile && removedRows.count == 0
+            && ![files fileExistsAtPath:downloadedFile] && [files fileExistsAtPath:unrelated];
         [bridge shutdown];
         [files removeItemAtPath:root error:nil];
         if (!passed) { NSLog(@"Local transfer failed: %@", error); return 1; }
-        NSLog(@"Local transfer passed: 65,536 bytes verified; 1:1 stop enforced after recheck.");
+        NSLog(@"Local transfer passed: payload verified, ratio stop enforced, and both removal options checked.");
     }
     return 0;
 }

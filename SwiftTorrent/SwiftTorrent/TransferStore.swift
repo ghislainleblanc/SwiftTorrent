@@ -61,8 +61,8 @@ final class TransferStore {
         await refresh()
     }
 
-    func remove(_ id: String) async {
-        do { try await engine.remove(id) }
+    func remove(_ id: String, deleteFiles: Bool = false) async {
+        do { try await engine.remove(id, deleteFiles: deleteFiles) }
         catch { errorMessage = error.localizedDescription }
 
         await refresh()
