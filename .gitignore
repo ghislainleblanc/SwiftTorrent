@@ -1,0 +1,19 @@
+# macOS metadata
+.DS_Store
+
+# Xcode user data and build outputs
+xcuserdata/
+*.xcuserstate
+DerivedData/
+build/
+*.xcarchive/
+*.xcresult/
+*.dSYM/
+*.dSYM.zip
+
+# Swift Package Manager build output
+.build/
+
+# Python bytecode from build scripts
+__pycache__/
+*.py[cod]
