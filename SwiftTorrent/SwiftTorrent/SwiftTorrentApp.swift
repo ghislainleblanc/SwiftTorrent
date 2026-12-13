@@ -53,7 +53,7 @@ struct SwiftTorrentApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     var body: some Scene {
-        Window("SwiftTorrent", id: "main") {
+        Window("Swift Torrent", id: "main") {
             ContentView(store: delegate.store)
         }
         .defaultSize(width: 820, height: 540)

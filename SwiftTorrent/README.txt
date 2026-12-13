@@ -1,4 +1,4 @@
-SwiftTorrent
+Swift Torrent
 
 Build and run the SwiftTorrent scheme in Xcode. Native static libraries and
 their headers are included in Vendor; no Homebrew installation or separate

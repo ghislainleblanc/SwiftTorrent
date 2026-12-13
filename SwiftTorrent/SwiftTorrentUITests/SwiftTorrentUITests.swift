@@ -8,6 +8,7 @@ final class SwiftTorrentUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-ApplePersistenceIgnoreState", "YES", "-SwiftTorrentUITesting", "YES"]
         app.launch()
+        XCTAssertTrue(app.windows["Swift Torrent"].waitForExistence(timeout: 10), app.debugDescription)
         let add = app.buttons["Add Torrent"]
         XCTAssertTrue(add.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(app.staticTexts["seedLimit"].waitForExistence(timeout: 5), app.debugDescription)

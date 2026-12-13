@@ -33,7 +33,7 @@ enum TransferFailure: LocalizedError {
         switch self {
         case .invalidFile: "Choose a readable .torrent file smaller than 16 MB."
         case .duplicate: "This torrent is already in your list."
-        case .deletionFailed(let reason): "SwiftTorrent couldn’t finish deleting the torrent’s files.\n\(reason)"
+        case .deletionFailed(let reason): "Swift Torrent couldn’t finish deleting the torrent’s files.\n\(reason)"
         }
     }
 }

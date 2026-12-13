@@ -60,7 +60,7 @@ struct ContentView: View {
                 .keyboardShortcut("o")
                 .disabled(!store.isReady)
         }
-        .navigationTitle("SwiftTorrent")
+        .navigationTitle("Swift Torrent")
         .frame(minWidth: 680, minHeight: 420)
     }
 }

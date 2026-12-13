@@ -19,7 +19,7 @@
       "kind": "group",
       "name": "Products",
       "children": [
-        { "path": "<PRODUCTS>/SwiftTorrent.app", "id": "85A7925130C9AB22004BFE93", "type": "wrapper.application", "index": false },
+        { "path": "<PRODUCTS>/Swift Torrent.app", "id": "85A7925130C9AB22004BFE93", "type": "wrapper.application", "index": false },
         { "path": "<PRODUCTS>/SwiftTorrentTests.xctest", "id": "85A7925E30C9AB23004BFE93", "type": "wrapper.cfbundle", "index": false },
         { "path": "<PRODUCTS>/SwiftTorrentUITests.xctest", "id": "85A7926830C9AB23004BFE93", "type": "wrapper.cfbundle", "index": false },
       ],
@@ -29,7 +29,7 @@
     {
       "name": "SwiftTorrent",
       "id": "85A7925030C9AB22004BFE93",
-      "product": "Products/SwiftTorrent.app",
+      "product": "Products/Swift Torrent.app",
       "product-type": "application",
       "build-phases": [
         "compile-sources",
@@ -73,7 +73,7 @@
           "\"$(SRCROOT)/Vendor/include\"",
         ],
         "INFOPLIST_FILE": "Info.plist",
-        "INFOPLIST_KEY_CFBundleDisplayName": "Swift Torrent",
+        "INFOPLIST_KEY_CFBundleDisplayName": "$(PRODUCT_NAME)",
         "INFOPLIST_KEY_LSApplicationCategoryType": "public.app-category.utilities",
         "INFOPLIST_KEY_NSHumanReadableCopyright": "",
         "LD_RUNPATH_SEARCH_PATHS": [
@@ -95,7 +95,8 @@
           "SystemConfiguration",
         ],
         "PRODUCT_BUNDLE_IDENTIFIER": "in.ghisla.SwiftTorrent",
-        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "PRODUCT_MODULE_NAME": "$(TARGET_NAME)",
+        "PRODUCT_NAME": "Swift Torrent",
         "REGISTER_APP_GROUPS": "YES",
         "STRING_CATALOG_GENERATE_SYMBOLS": "YES",
         "SWIFT_APPROACHABLE_CONCURRENCY": "YES",
@@ -136,7 +137,7 @@
         "SWIFT_EMIT_LOC_STRINGS": "NO",
         "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY": "YES",
         "SWIFT_VERSION": "5.0",
-        "TEST_HOST": "$(BUILT_PRODUCTS_DIR)/SwiftTorrent.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/SwiftTorrent",
+        "TEST_HOST": "$(BUILT_PRODUCTS_DIR)/Swift Torrent.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Swift Torrent",
       },
     }, {
       "name": "SwiftTorrentUITests",
