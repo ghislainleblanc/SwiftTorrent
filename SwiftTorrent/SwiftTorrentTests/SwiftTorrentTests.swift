@@ -61,7 +61,11 @@ struct SwiftTorrentTests {
         #expect(restoredRows.first?.paused == true)
         let invalid = try #require(URL(string: "magnet:?dn=MissingHash"))
         await #expect(throws: (any Error).self) { try await restored.add(invalid) }
+        let destination = try #require(await restored.destination(for: row.id))
+        try await restored.remove(row.id, deleteFiles: true)
         try await restored.shutdown()
+        #expect(!FileManager.default.fileExists(atPath: destination.path))
+        #expect(FileManager.default.fileExists(atPath: downloads.path))
     }
 
     @Test func recordRoundTrip() throws {
@@ -154,9 +158,12 @@ struct SwiftTorrentTests {
         await store.remove(transfer.id, deleteFiles: true)
         #expect(try await stopped.snapshots().isEmpty)
         let deadline = ContinuousClock.now + .seconds(5)
-        while FileManager.default.fileExists(atPath: payload.path), ContinuousClock.now < deadline {
+        while FileManager.default.fileExists(atPath: secondDestination.path), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(50))
+            _ = try await stopped.snapshots()
         }
+        #expect(!FileManager.default.fileExists(atPath: secondDestination.path))
+        #expect(FileManager.default.fileExists(atPath: destination.path))
         #expect(!FileManager.default.fileExists(atPath: payload.path))
         #expect(FileManager.default.fileExists(atPath: file.path))
         try await stopped.shutdown()

@@ -26,8 +26,8 @@ struct ContentView: View {
                     TransferRow(transfer: transfer, store: store)
                 }
                 .listStyle(.inset)
+                .scrollContentBackground(.hidden)
             }
-
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             TransferFooter(count: store.transfers.count)
@@ -36,6 +36,10 @@ struct ContentView: View {
                 .padding(.top, 8)
         }
         .background(dropTargeted ? Color.accentColor.opacity(0.12) : Color.clear)
+        .containerBackground(for: .window) {
+            Color.clear.glassEffect(.regular, in: .rect)
+        }
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .dropDestination(for: URL.self) { urls, _ in
             guard store.isReady else { return false }
             Task { await store.add(urls) }
@@ -56,11 +60,13 @@ struct ContentView: View {
             Button("OK") { store.errorMessage = nil }
         } message: { Text(store.errorMessage ?? "") }
         .toolbar {
-            Button("Add Torrent", systemImage: "plus") { choosingFile = true }
-                .keyboardShortcut("o")
-                .disabled(!store.isReady)
+            ToolbarSpacer(.flexible)
+            ToolbarItem {
+                Button("Add Torrent", systemImage: "plus") { choosingFile = true }
+                    .keyboardShortcut("o")
+                    .disabled(!store.isReady)
+            }
         }
-        .navigationTitle("Swift Torrent")
         .frame(minWidth: 680, minHeight: 420)
     }
 }
@@ -155,7 +161,7 @@ private struct TransferRow: View {
                 Task { await store.remove(transfer.id, deleteFiles: true) }
             }
         } message: {
-            Text("This removes “\(transfer.name)” from the list and permanently deletes its downloaded files.")
+            Text("This removes “\(transfer.name)” from the list and permanently deletes its downloaded files. Swift Torrent also removes the download folder if it’s empty.")
         }
     }
 }

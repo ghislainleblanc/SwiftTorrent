@@ -9,8 +9,9 @@ Drop one or more .torrent files onto the window, or choose Add Torrent (Cmd-O).
 All payload files download into a unique Torrent-<hash> subfolder in Downloads.
 The original .torrent can be moved or deleted after import. Remove Transfer
 keeps downloaded files. Use Remove and Delete Files in the transfer menu to
-permanently delete that torrent's downloaded files after confirming. Closing
-the window keeps transfers running; quitting stops them. Active transfers resume
+permanently delete that torrent's downloaded files after confirming. Swift Torrent
+also removes the torrent's folder if it's empty. Closing the window keeps
+transfers running; quitting stops them. Active transfers resume
 on the next launch; paused transfers stay paused.
 
 Each verified, completed torrent seeds until its lifetime uploaded payload

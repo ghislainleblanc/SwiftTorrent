@@ -10,14 +10,18 @@
 #include <libtorrent/hex.hpp>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
+#include <cerrno>
+#include <cstring>
 #include <map>
 #include <thread>
+#include <unistd.h>
 
 namespace lt = libtorrent;
 
 struct Transfer {
     lt::torrent_handle handle;
     std::string resumePath;
+    std::string destination;
     bool ratioStopped = false;
 };
 
@@ -54,6 +58,7 @@ static void report(NSError **error, const std::exception &exception) {
 @implementation TorrentBridge {
     std::unique_ptr<lt::session> _session;
     std::map<std::string, Transfer> _transfers;
+    std::map<lt::torrent_handle, std::string> _pendingFolderRemovals;
     NSMutableArray<NSString *> *_deletionFailures;
 }
 
@@ -108,11 +113,28 @@ static void report(NSError **error, const std::exception &exception) {
         auto handle = _session->add_torrent(params);
         auto status = handle.status();
         bool reached = [TorrentBridge shouldStopComplete:status.is_seeding uploaded:status.all_time_upload downloaded:status.all_time_download];
-        _transfers.emplace(key, Transfer{handle, resumePath.UTF8String, reached});
+        _transfers.emplace(key, Transfer{handle, resumePath.UTF8String, params.save_path, reached});
         if (!paused && !reached) handle.resume();
 
         return string(key);
     } catch (const std::exception &e) { report(error, e); return nil; }
+}
+
+- (void)finishDeletion:(const lt::torrent_handle &)handle error:(const lt::error_code &)error {
+    auto folder = _pendingFolderRemovals.extract(handle);
+    if (error) {
+        [_deletionFailures addObject:string(error.message())];
+        return;
+    }
+
+    // rmdir atomically preserves the folder if it contains any other files.
+    if (!folder.empty() && ::rmdir(folder.mapped().c_str()) != 0) {
+        int reason = errno;
+        if (reason != ENOENT && reason != ENOTEMPTY) {
+            [_deletionFailures addObject:[NSString stringWithFormat:@"%@: %s",
+                string(folder.mapped()), std::strerror(reason)]];
+        }
+    }
 }
 
 - (void)drainAlerts {
@@ -128,9 +150,11 @@ static void report(NSError **error, const std::exception &exception) {
                 NSData *data = [NSData dataWithBytes:bytes.data() length:bytes.size()];
                 [data writeToFile:string(transfer.resumePath) atomically:YES];
             }
+        } else if (auto *deleted = lt::alert_cast<lt::torrent_deleted_alert>(alert)) {
+            [self finishDeletion:deleted->handle error:lt::error_code{}];
         } else if (auto *failed = lt::alert_cast<lt::torrent_delete_failed_alert>(alert)) {
             // An empty error means there was no storage, as with a magnet awaiting metadata.
-            if (failed->error) [_deletionFailures addObject:string(failed->error.message())];
+            [self finishDeletion:failed->handle error:failed->error];
         }
     }
 }
@@ -172,6 +196,10 @@ static void report(NSError **error, const std::exception &exception) {
 - (void)remove:(NSString *)identifier deleteFiles:(BOOL)deleteFiles {
     auto it = _transfers.find(identifier.UTF8String);
     if (it == _transfers.end()) return;
+    if (deleteFiles) {
+        // A reimport can have the same hash but a different handle and folder.
+        _pendingFolderRemovals.emplace(it->second.handle, it->second.destination);
+    }
     _session->remove_torrent(it->second.handle, deleteFiles ? lt::session::delete_files : lt::remove_flags_t{});
     _transfers.erase(it);
 }

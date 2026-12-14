@@ -56,6 +56,7 @@ struct SwiftTorrentApp: App {
         Window("Swift Torrent", id: "main") {
             ContentView(store: delegate.store)
         }
+        .windowToolbarStyle(.unified(showsTitle: false))
         .defaultSize(width: 820, height: 540)
     }
 }
