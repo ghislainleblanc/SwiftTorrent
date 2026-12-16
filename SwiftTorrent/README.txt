@@ -14,6 +14,12 @@ also removes the torrent's folder if it's empty. Closing the window keeps
 transfers running; quitting stops them. Active transfers resume
 on the next launch; paused transfers stay paused.
 
+An active download shows Stalled after 30 seconds without receiving file data.
+It keeps trying and the warning clears as soon as data starts arriving again.
+If connected peers lack some of the pieces you need for a full minute, a
+separate warning shows how many are missing. The download keeps running, and
+the warning clears when peers can supply all remaining pieces or disconnect.
+
 Each verified, completed torrent seeds until its lifetime uploaded payload
 bytes reach its lifetime downloaded payload bytes. Protocol overhead is
 excluded. Uploading during downloading is allowed; reaching 1:1 early never

@@ -102,7 +102,14 @@ private struct TransferRow: View {
                     .accessibilityHidden(true)
                 Text(transfer.name).font(.headline).lineLimit(2)
                 Spacer()
-                Text(transfer.status).font(.caption).foregroundStyle(.secondary)
+                if transfer.status == "Stalled" {
+                    Label(transfer.status, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.primary, .orange)
+                        .fixedSize()
+                        .help("No file data received for 30 seconds. The download will continue automatically when data arrives.")
+                } else {
+                    Text(transfer.status).foregroundStyle(.secondary)
+                }
                 Button(transfer.paused ? "Resume" : "Pause",
                     systemImage: transfer.paused ? "play.fill" : "pause.fill") {
                     Task { await store.toggle(transfer) }
@@ -146,6 +153,16 @@ private struct TransferRow: View {
                 Text("Uploaded \(transfer.uploaded.formatted(.byteCount(style: .file)))")
                 Spacer()
                 Text("Ratio \(transfer.downloaded > 0 ? Double(transfer.uploaded) / Double(transfer.downloaded) : 0, format: .number.precision(.fractionLength(2))) / 1.00")
+            }
+
+            if transfer.unavailablePieces > 0 {
+                Label {
+                    Text("^[\(transfer.unavailablePieces) piece](inflect: true) missing. This download is unlikely to finish with the current peers.")
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+                .help("Swift Torrent will keep looking for peers that have the missing pieces.")
             }
 
             if !transfer.error.isEmpty {

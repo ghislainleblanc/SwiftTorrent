@@ -11,18 +11,68 @@
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <thread>
 #include <unistd.h>
 
 namespace lt = libtorrent;
+using Clock = std::chrono::steady_clock;
+
+struct DownloadHealth {
+    bool stalled = false;
+    int unavailablePieces = 0;
+};
 
 struct Transfer {
     lt::torrent_handle handle;
     std::string resumePath;
     std::string destination;
     bool ratioStopped = false;
+    std::optional<Clock::time_point> idleSince;
+    std::optional<Clock::time_point> incompleteSince;
+    std::int64_t lastPayload = 0;
+
+    void resetTimers() {
+        idleSince.reset();
+        incompleteSince.reset();
+    }
+
+    DownloadHealth health(const lt::torrent_status &s, Clock::time_point now) {
+        if (ratioStopped || s.errc || (s.flags & lt::torrent_flags::paused) ||
+            s.state != lt::torrent_status::downloading || !s.has_metadata || s.is_finished) {
+            resetTimers();
+            return {};
+        }
+
+        // Count even small payload arrivals that round down to 0 B/s.
+        if (!idleSince || s.total_payload_download != lastPayload) {
+            lastPayload = s.total_payload_download;
+            idleSince = now;
+        }
+        DownloadHealth result;
+        result.stalled = now - *idleSince >= std::chrono::seconds(30);
+
+        // Peers can collectively provide a complete copy without any one seed.
+        if (s.num_peers == 0 || s.num_seeds > 0 || s.distributed_full_copies != 0) {
+            incompleteSince.reset();
+            return result;
+        }
+        if (!incompleteSince) incompleteSince = now;
+        if (now - *incompleteSince < std::chrono::minutes(1)) return result;
+
+        // Only count pieces we still need, after allowing time for peer discovery.
+        std::vector<int> availability;
+        handle.piece_availability(availability);
+        if (availability.size() != static_cast<std::size_t>(s.pieces.size())) return result;
+        for (auto piece : s.pieces.range()) {
+            if (!s.pieces[piece] && availability[static_cast<int>(piece)] == 0)
+                ++result.unavailablePieces;
+        }
+        return result;
+    }
 };
 
 static NSString *string(const std::string &value) {
@@ -160,6 +210,10 @@ static void report(NSError **error, const std::exception &exception) {
 }
 
 - (NSData *)snapshots {
+    return [self snapshotsAt:Clock::now()];
+}
+
+- (NSData *)snapshotsAt:(Clock::time_point)now {
     [self drainAlerts];
     NSMutableArray *rows = [NSMutableArray array];
     for (auto &[key, transfer] : _transfers) {
@@ -173,14 +227,16 @@ static void report(NSError **error, const std::exception &exception) {
         }
 
         BOOL paused = bool(s.flags & lt::torrent_flags::paused);
+        auto health = transfer.health(s, now);
         NSString *state = transfer.ratioStopped ? @"Complete — ratio reached"
             : s.errc ? @"Error" : paused ? @"Paused" : s.is_seeding ? @"Seeding"
             : s.state == lt::torrent_status::checking_files || s.state == lt::torrent_status::checking_resume_data
-                ? @"Checking" : !s.has_metadata ? @"Fetching metadata" : @"Downloading";
+                ? @"Checking" : !s.has_metadata ? @"Fetching metadata" : health.stalled ? @"Stalled" : @"Downloading";
         [rows addObject:@{@"id":string(key), @"name":string(s.name), @"progress":@(s.progress),
             @"downloaded":@(s.all_time_download), @"uploaded":@(s.all_time_upload),
             @"downloadRate":@(s.download_payload_rate), @"uploadRate":@(s.upload_payload_rate),
             @"total":@(s.total_wanted), @"status":state, @"paused":@(paused),
+            @"unavailablePieces":@(health.unavailablePieces),
             @"ratioStopped":@(transfer.ratioStopped), @"error":s.errc ? string(s.errc.message()) : @""}];
     }
 
@@ -190,6 +246,7 @@ static void report(NSError **error, const std::exception &exception) {
 - (void)setPaused:(BOOL)paused identifier:(NSString *)identifier {
     auto it = _transfers.find(identifier.UTF8String);
     if (it == _transfers.end() || it->second.ratioStopped) return;
+    it->second.resetTimers();
     if (paused) it->second.handle.pause(); else it->second.handle.resume();
 }
 

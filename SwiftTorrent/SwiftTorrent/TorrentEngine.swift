@@ -13,6 +13,7 @@ struct TransferSnapshot: Codable, Identifiable, Sendable {
     var paused: Bool
     var ratioStopped: Bool
     var error: String
+    var unavailablePieces: Int = 0
 }
 
 struct TransferRecord: Codable, Identifiable, Sendable {
