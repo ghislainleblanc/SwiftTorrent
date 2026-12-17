@@ -154,6 +154,7 @@ struct SwiftTorrentTests {
 
         let payload = secondDestination.appendingPathComponent("test.txt")
         try Data([0]).write(to: payload)
+        try Data([1]).write(to: secondDestination.appendingPathComponent(".DS_Store"))
         let store = await TransferStore(engine: stopped)
         await store.remove(transfer.id, deleteFiles: true)
         #expect(try await stopped.snapshots().isEmpty)
@@ -167,6 +168,65 @@ struct SwiftTorrentTests {
         #expect(!FileManager.default.fileExists(atPath: payload.path))
         #expect(FileManager.default.fileExists(atPath: file.path))
         try await stopped.shutdown()
+    }
+
+    enum ExtraContent: CaseIterable { case none, hiddenFile, unrelatedFolder, symlink }
+
+    @Test(arguments: ExtraContent.allCases)
+    func deleteFilesCleansNestedFoldersWithFinderMetadata(extra: ExtraContent) async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: directory) }
+        let torrent = directory.appendingPathComponent("example.torrent")
+        // A single payload file at book/sub/test.txt.
+        var metadata = Data(("d4:infod5:filesld6:lengthi1e4:pathl3:sub8:test.txteee" +
+            "4:name4:book12:piece lengthi16384e6:pieces20:").utf8)
+        metadata.append(Data(repeating: 0, count: 20))
+        metadata.append(Data("ee".utf8))
+        try metadata.write(to: torrent)
+
+        let engine = LibtorrentEngine(root: directory.appendingPathComponent("state"), downloads: directory, localOnly: true)
+        try await engine.restore()
+        try await engine.add(torrent)
+        let id = try #require(try await engine.snapshots().first?.id)
+        try await engine.setPaused(true, id: id)
+        let destination = try #require(await engine.destination(for: id))
+        let nested = destination.appendingPathComponent("book/sub")
+        try files.createDirectory(at: nested, withIntermediateDirectories: true)
+        let payload = nested.appendingPathComponent("test.txt")
+        try Data([0]).write(to: payload)
+        try Data([1]).write(to: destination.appendingPathComponent(".DS_Store"))
+        let finderFile = nested.appendingPathComponent(".DS_Store")
+        let hiddenFile = nested.appendingPathComponent(".keep")
+        let unrelated = destination.appendingPathComponent("personal")
+        if extra == .symlink {
+            try files.createSymbolicLink(at: finderFile, withDestinationURL: torrent)
+        } else {
+            try Data([1]).write(to: finderFile)
+        }
+        if extra == .hiddenFile { try Data([2]).write(to: hiddenFile) }
+        if extra == .unrelatedFolder {
+            try files.createDirectory(at: unrelated, withIntermediateDirectories: false)
+        }
+
+        try await engine.remove(id, deleteFiles: true)
+        try await engine.shutdown()
+        if let failure = await engine.takeDeletionFailure() { Issue.record(failure) }
+        #expect(!files.fileExists(atPath: payload.path))
+        #expect(files.fileExists(atPath: destination.path) == (extra != .none))
+        switch extra {
+        case .none: break
+        case .hiddenFile:
+            #expect(try Data(contentsOf: hiddenFile) == Data([2]))
+            #expect(files.fileExists(atPath: finderFile.path))
+        case .unrelatedFolder:
+            #expect(files.fileExists(atPath: unrelated.path))
+            #expect(!files.fileExists(atPath: nested.path))
+        case .symlink:
+            #expect(try files.destinationOfSymbolicLink(atPath: finderFile.path) == torrent.path)
+            #expect(try Data(contentsOf: torrent) == metadata)
+        }
     }
 
     @Test func engineRejectsInvalidMetadata() async throws {

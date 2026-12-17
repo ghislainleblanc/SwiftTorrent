@@ -10,9 +10,11 @@ All payload files download into a unique Torrent-<hash> subfolder in Downloads.
 The original .torrent can be moved or deleted after import. Remove Transfer
 keeps downloaded files. Use Remove and Delete Files in the transfer menu to
 permanently delete that torrent's downloaded files after confirming. Swift Torrent
-also removes the torrent's folder if it's empty. Closing the window keeps
-transfers running; quitting stops them. Active transfers resume
-on the next launch; paused transfers stay paused.
+removes the torrent's folder and its subfolders when they're empty or contain
+only Finder's .DS_Store file. It keeps unrelated files and folders.
+
+Closing the window keeps transfers running. Quitting stops them. Active
+transfers resume on the next launch and paused transfers stay paused.
 
 An active download shows Stalled after 30 seconds without receiving file data.
 It keeps trying and the warning clears as soon as data starts arriving again.

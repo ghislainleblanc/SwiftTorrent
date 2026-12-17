@@ -13,8 +13,13 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
+#include <set>
 #include <thread>
 #include <unistd.h>
 
@@ -105,10 +110,77 @@ static void report(NSError **error, const std::exception &exception) {
         userInfo:@{NSLocalizedDescriptionKey: string(exception.what())}];
 }
 
+struct PendingDeletion {
+    std::string destination;
+    std::shared_ptr<const lt::torrent_info> info;
+
+    // Reverse path order puts each child before its parent. Leave directories
+    // that aren't part of the torrent alone, even if they're empty.
+    auto payloadFolders() const {
+        using Path = std::filesystem::path;
+        std::set<Path, std::greater<>> folders;
+        if (!info) return folders;
+
+        const auto &files = info->layout();
+        for (auto i : files.file_range()) {
+            Path path = Path(files.file_path(i)).parent_path();
+            if (path.is_absolute()) continue;
+            while (!path.empty() && folders.insert(path).second) path = path.parent_path();
+        }
+        return folders;
+    }
+};
+
+// Only discard Finder metadata when nothing else remains in this directory.
+static int removeFinderMetadata(int root, const char *path) {
+    int fd = ::openat(root, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH);
+    if (fd < 0) return errno;
+    std::unique_ptr<DIR, decltype(&closedir)> directory(::fdopendir(fd), closedir);
+    if (!directory) {
+        int reason = errno;
+        ::close(fd);
+        return reason;
+    }
+
+    bool found = false;
+    errno = 0;
+    while (auto *entry = ::readdir(directory.get())) {
+        if (!std::strcmp(entry->d_name, ".") || !std::strcmp(entry->d_name, "..")) continue;
+        if (entry->d_type != DT_REG || std::strcmp(entry->d_name, ".DS_Store")) return ENOTEMPTY;
+        found = true;
+    }
+    if (errno) return errno;
+    if (found && ::unlinkat(fd, ".DS_Store", 0) != 0 && errno != ENOENT) return errno;
+    return 0;
+}
+
+static int removeEmptyFolders(const PendingDeletion &deletion) {
+    const char *destination = deletion.destination.c_str();
+    if (::rmdir(destination) == 0) return 0;
+    if (errno != ENOTEMPTY) return errno;
+
+    // Anchor all payload paths to the destination and never follow symlinks.
+    auto folders = deletion.payloadFolders();
+    int root = ::open(destination, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (root < 0) return errno;
+    constexpr int flags = AT_REMOVEDIR | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH;
+    int reason = 0;
+    for (const auto &folder : folders) {
+        reason = removeFinderMetadata(root, folder.c_str());
+        if (!reason && ::unlinkat(root, folder.c_str(), flags) != 0) reason = errno;
+        if (reason == ENOENT || reason == ENOTEMPTY) reason = 0;
+        if (reason) break;
+    }
+    if (!reason) reason = removeFinderMetadata(root, ".");
+    ::close(root);
+    if (!reason && ::rmdir(destination) != 0) return errno;
+    return reason;
+}
+
 @implementation TorrentBridge {
     std::unique_ptr<lt::session> _session;
     std::map<std::string, Transfer> _transfers;
-    std::map<lt::torrent_handle, std::string> _pendingFolderRemovals;
+    std::map<lt::torrent_handle, PendingDeletion> _pendingFolderRemovals;
     NSMutableArray<NSString *> *_deletionFailures;
 }
 
@@ -172,18 +244,17 @@ static void report(NSError **error, const std::exception &exception) {
 
 - (void)finishDeletion:(const lt::torrent_handle &)handle error:(const lt::error_code &)error {
     auto folder = _pendingFolderRemovals.extract(handle);
-    if (error) {
+    // libtorrent can delete the payload but fail to remove a nonempty subfolder.
+    if (error && error != boost::system::errc::directory_not_empty) {
         [_deletionFailures addObject:string(error.message())];
         return;
     }
 
-    // rmdir atomically preserves the folder if it contains any other files.
-    if (!folder.empty() && ::rmdir(folder.mapped().c_str()) != 0) {
-        int reason = errno;
-        if (reason != ENOENT && reason != ENOTEMPTY) {
-            [_deletionFailures addObject:[NSString stringWithFormat:@"%@: %s",
-                string(folder.mapped()), std::strerror(reason)]];
-        }
+    if (folder.empty()) return;
+    int reason = removeEmptyFolders(folder.mapped());
+    if (reason && reason != ENOENT && reason != ENOTEMPTY) {
+        [_deletionFailures addObject:[NSString stringWithFormat:@"%@: %s",
+            string(folder.mapped().destination), std::strerror(reason)]];
     }
 }
 
@@ -255,7 +326,8 @@ static void report(NSError **error, const std::exception &exception) {
     if (it == _transfers.end()) return;
     if (deleteFiles) {
         // A reimport can have the same hash but a different handle and folder.
-        _pendingFolderRemovals.emplace(it->second.handle, it->second.destination);
+        _pendingFolderRemovals.emplace(it->second.handle,
+            PendingDeletion{it->second.destination, it->second.handle.torrent_file()});
     }
     _session->remove_torrent(it->second.handle, deleteFiles ? lt::session::delete_files : lt::remove_flags_t{});
     _transfers.erase(it);
