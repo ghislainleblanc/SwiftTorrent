@@ -38,7 +38,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateTask?.cancel()
 
         Task {
-            await store.shutdown { reason in
+            await updateTask?.value
+            let deletionFailure = await store.shutdown { reason in
                 let alert = NSAlert()
                 alert.alertStyle = .warning
                 alert.messageText = "Couldn’t save all transfers before quitting"
@@ -46,6 +47,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 alert.addButton(withTitle: "Retry")
                 alert.addButton(withTitle: "Quit Anyway").hasDestructiveAction = true
                 return alert.runModal() != .alertSecondButtonReturn
+            }
+            if let deletionFailure {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Some downloaded files could not be deleted"
+                alert.informativeText = deletionFailure
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
             }
             sender.reply(toApplicationShouldTerminate: true)
         }

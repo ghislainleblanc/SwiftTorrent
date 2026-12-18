@@ -16,6 +16,7 @@ struct TransferSnapshot: Codable, Identifiable, Sendable {
     var error: String
     var unavailablePieces: Int = 0
     var recoveryHint: String?
+    var canDeleteFiles: Bool = false
 }
 
 struct TransferRecord: Codable, Identifiable, Sendable {
@@ -69,9 +70,6 @@ extension TorrentEngine {
                 while !Task.isCancelled {
                     do { continuation.yield(.success(try await snapshots())) }
                     catch { continuation.yield(.failure(error)) }
-                    if let failure = await takeDeletionFailure() {
-                        continuation.yield(.failure(failure))
-                    }
                     if let failure = await takeCheckpointFailure() {
                         continuation.yield(.failure(failure))
                     }
@@ -118,16 +116,21 @@ actor LibtorrentEngine: TorrentEngine {
 
     func restore() throws {
         guard phase == .awaitingRestore else { return }
+        let decoded: [TransferRecord]
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             do {
-                records = try JSONDecoder().decode([TransferRecord].self, from: Data(contentsOf: manifest))
+                decoded = try JSONDecoder().decode([TransferRecord].self, from: Data(contentsOf: manifest))
             } catch CocoaError.fileReadNoSuchFile {
-                records = []
+                decoded = []
             }
         } catch {
             throw TransferFailure.manifestUnavailable(error.localizedDescription)
         }
+        guard Set(decoded.map(\.id)).count == decoded.count else {
+            throw TransferFailure.manifestUnavailable("The saved list contains duplicate transfer identifiers.")
+        }
+        records = decoded
 
         // A bad individual torrent must not stop the other records from running.
         phase = .ready
@@ -192,7 +195,10 @@ actor LibtorrentEngine: TorrentEngine {
         } catch {
             bridge.remove(id, deleteFiles: false)
             records.removeAll { $0.id == id }
-            try? FileManager.default.removeItem(at: destination)
+            // Roll back only an empty folder. Other files may have appeared during import.
+            destination.withUnsafeFileSystemRepresentation { path in
+                if let path { _ = rmdir(path) }
+            }
             throw error
         }
     }
@@ -243,7 +249,7 @@ actor LibtorrentEngine: TorrentEngine {
                 ratioStopped: record.ratioStopped, error: reason,
                 recoveryHint: record.magnetURL == nil
                     ? "Add the original .torrent file again to restore this transfer."
-                    : "Open the original magnet link again to restore this transfer."))
+                    : "Open a magnet link for the entire torrent to restore this transfer."))
         }
         return (values, policyChanged)
     }
@@ -273,8 +279,8 @@ actor LibtorrentEngine: TorrentEngine {
 
     func remove(_ id: String, deleteFiles: Bool) throws {
         guard phase == .ready, let index = records.firstIndex(where: { $0.id == id }) else { return }
-        if deleteFiles && failedRestores[id] != nil {
-            throw TransferFailure.deletionFailed("Restore the transfer first so Swift Torrent can identify its files.")
+        if deleteFiles && (failedRestores[id] != nil || !bridge.canDeleteFiles(for: id)) {
+            throw TransferFailure.deletionFailed("Wait for the torrent file list or restore the transfer before deleting its files.")
         }
         let previous = records
         records.remove(at: index)

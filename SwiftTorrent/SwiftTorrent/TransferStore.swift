@@ -4,7 +4,18 @@ import Observation
 @MainActor @Observable
 final class TransferStore {
     private(set) var transfers: [TransferSnapshot] = []
-    var errorMessage: String?
+    private var generalError: String?
+    private var pendingDeletionMessage: String?
+    var errorMessage: String? {
+        get {
+            let messages = [generalError, pendingDeletionMessage].compactMap { $0 }
+            return messages.isEmpty ? nil : messages.joined(separator: "\n\n")
+        }
+        set {
+            generalError = newValue
+            if newValue == nil { pendingDeletionMessage = nil }
+        }
+    }
     private(set) var isReady = false
 
     private let engine: any TorrentEngine
@@ -32,7 +43,15 @@ final class TransferStore {
             case .success(let snapshots): transfers = snapshots
             case .failure(let error): errorMessage = error.localizedDescription
             }
+            // Consume deletion errors here so cancellation cannot discard a
+            // failure buffered in the update stream just before quitting.
+            if let failure = await engine.takeDeletionFailure() { recordDeletionFailure(failure) }
         }
+    }
+
+    private func recordDeletionFailure(_ failure: TransferFailure) {
+        pendingDeletionMessage = [pendingDeletionMessage, failure.localizedDescription]
+            .compactMap { $0 }.joined(separator: "\n")
     }
 
     func refresh() async {
@@ -74,18 +93,23 @@ final class TransferStore {
 
     func destination(_ id: String) async -> URL? { await engine.destination(for: id) }
 
-    func shutdown(shouldRetry: (String) -> Bool) async {
+    @discardableResult
+    func shutdown(shouldRetry: (String) -> Bool) async -> String? {
         isReady = false
         while true {
             do {
                 try await engine.shutdown()
-                return
+                break
             } catch {
                 if !shouldRetry(error.localizedDescription) {
                     await engine.quitWithoutSaving()
-                    return
+                    break
                 }
             }
         }
+        // Closing the session releases the final disk jobs and can itself
+        // complete a pending deletion after polling has stopped.
+        if let failure = await engine.takeDeletionFailure() { recordDeletionFailure(failure) }
+        return pendingDeletionMessage
     }
 }

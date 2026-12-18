@@ -1,12 +1,20 @@
 #if DEBUG
 import Foundation
 
-/// Keeps UI automation separate from real transfers and public peers.
+/// Both the hosted Swift tests and the UI tests launch the app delegate.
 enum AppTestConfiguration {
-    static func engine() -> LibtorrentEngine? {
-        guard ProcessInfo.processInfo.arguments.contains("-SwiftTorrentUITesting") else { return nil }
+    static let isTesting: Bool = {
+        let process = ProcessInfo.processInfo
+        return process.arguments.contains("-SwiftTorrentUITesting")
+            || process.environment["XCTestConfigurationFilePath"] != nil
+            || process.environment["XCTestBundlePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }()
 
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("SwiftTorrent-UI-" + UUID().uuidString)
+    static func engine() -> LibtorrentEngine? {
+        guard isTesting else { return nil }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("SwiftTorrent-Test-" + UUID().uuidString)
         let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
         try? FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
 

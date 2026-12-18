@@ -58,6 +58,8 @@ struct Transfer {
     PayloadCounter downloaded;
     bool ratioStopped = false;
     std::unique_ptr<lt::add_torrent_params> pendingMagnet;
+    dev_t device;
+    ino_t inode;
     std::string metadataError;
     std::optional<Clock::time_point> idleSince;
     std::optional<Clock::time_point> incompleteSince;
@@ -141,7 +143,12 @@ static void validateLayout(const lt::torrent_info &info) {
 static lt::add_torrent_params parse(NSData *data) {
     // Magnet sources are UTF-8 URLs; file sources are bencoded metadata.
     std::string_view source((const char *)data.bytes, data.length);
-    if (source.starts_with("magnet:")) return lt::parse_magnet_uri(source);
+    if (source.starts_with("magnet:")) {
+        auto params = lt::parse_magnet_uri(source);
+        if (!params.file_priorities.empty() || (params.flags & lt::torrent_flags::default_dont_download))
+            throw std::runtime_error("Selective downloads are not supported. Open a magnet link for the entire torrent.");
+        return params;
+    }
     auto params = lt::load_torrent_buffer(lt::span<const char>((const char *)data.bytes, data.length));
     validateLayout(*params.ti);
     return params;
@@ -156,9 +163,18 @@ struct PendingDeletion {
     lt::torrent_handle handle;
     std::string destination;
     std::shared_ptr<const lt::torrent_info> info;
+    NSFileHandle *directory;
+
+    // Keep the original directory open while libtorrent finishes disk jobs.
+    // A renamed folder or a replacement at the same path is no longer ours.
+    int verifyDirectory() const {
+        struct stat pinned, current;
+        if (::fstat(directory.fileDescriptor, &pinned) != 0) return errno;
+        if (::lstat(destination.c_str(), &current) != 0) return errno == ENOENT ? ESTALE : errno;
+        return current.st_dev == pinned.st_dev && current.st_ino == pinned.st_ino ? 0 : ESTALE;
+    }
 
     int removePayload(int root) const {
-        if (!info) return 0;
         constexpr int flags = AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH;
         const auto &files = info->layout();
         for (auto i : files.file_range()) {
@@ -180,7 +196,6 @@ struct PendingDeletion {
     auto payloadFolders() const {
         using Path = std::filesystem::path;
         std::set<Path, std::greater<>> folders;
-        if (!info) return folders;
 
         const auto &files = info->layout();
         for (auto i : files.file_range()) {
@@ -218,9 +233,8 @@ static int removeFinderMetadata(int root, const char *path) {
 
 static int deleteFiles(const PendingDeletion &deletion) {
     const char *destination = deletion.destination.c_str();
-    // Anchor all payload paths to the destination and never follow symlinks.
-    int root = ::open(destination, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-    if (root < 0) return errno;
+    if (int reason = deletion.verifyDirectory()) return reason;
+    int root = deletion.directory.fileDescriptor;
     constexpr int flags = AT_REMOVEDIR | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH;
     int reason = deletion.removePayload(root);
     for (const auto &folder : deletion.payloadFolders()) {
@@ -230,7 +244,7 @@ static int deleteFiles(const PendingDeletion &deletion) {
         if (reason == ENOENT || reason == ENOTEMPTY) reason = 0;
     }
     if (!reason) reason = removeFinderMetadata(root, ".");
-    ::close(root);
+    if (!reason) reason = deletion.verifyDirectory();
     if (!reason && ::rmdir(destination) != 0) return errno;
     return reason;
 }
@@ -335,9 +349,17 @@ static int deleteFiles(const PendingDeletion &deletion) {
         // This app never renames files. Use only the paths we just validated.
         params.renamed_files.clear();
         params.part_file_dir.clear();
+        // Older resume files may have inherited file selection from a magnet.
+        params.file_priorities.clear();
+        params.piece_priorities.clear();
         params.save_path = destination.UTF8String;
-        params.flags &= ~lt::torrent_flags::auto_managed;
+        params.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::default_dont_download
+            | lt::torrent_flags::share_mode);
         params.flags |= lt::torrent_flags::paused | lt::torrent_flags::duplicate_is_error;
+
+        struct stat folder;
+        if (::lstat(params.save_path.c_str(), &folder) != 0 || !S_ISDIR(folder.st_mode))
+            throw std::runtime_error("The original download folder is missing or has been replaced.");
 
         std::unique_ptr<lt::add_torrent_params> pending;
         if (!params.ti) {
@@ -349,7 +371,8 @@ static int deleteFiles(const PendingDeletion &deletion) {
         auto status = handle.status();
         bool reached = [TorrentBridge shouldStopComplete:status.is_seeding uploaded:status.all_time_upload downloaded:status.all_time_download];
         _transfers.emplace(key, Transfer{handle, resumePath.UTF8String, params.save_path,
-            {params.total_uploaded}, {params.total_downloaded}, reached, std::move(pending)});
+            {params.total_uploaded}, {params.total_downloaded}, reached, std::move(pending),
+            folder.st_dev, folder.st_ino});
         if (!paused && !reached) handle.resume();
 
         return string(key);
@@ -438,7 +461,8 @@ static int deleteFiles(const PendingDeletion &deletion) {
             @"downloadRate":@(s.download_payload_rate), @"uploadRate":@(s.upload_payload_rate),
             @"total":@(s.total_wanted), @"status":state, @"paused":@(paused),
             @"unavailablePieces":@(health.unavailablePieces),
-            @"ratioStopped":@(transfer.ratioStopped), @"error":error}];
+            @"ratioStopped":@(transfer.ratioStopped), @"error":error,
+            @"canDeleteFiles":@(!transfer.pendingMagnet && s.has_metadata)}];
     }
 
     if (_metadataSession && _metadataSession->get_torrents().empty()) _metadataSession.reset();
@@ -453,15 +477,39 @@ static int deleteFiles(const PendingDeletion &deletion) {
     if (paused) it->second.handle.pause(); else it->second.handle.resume();
 }
 
+- (BOOL)canDeleteFilesForIdentifier:(NSString *)identifier {
+    auto it = _transfers.find(identifier.UTF8String);
+    return it != _transfers.end() && !it->second.pendingMagnet && it->second.handle.torrent_file();
+}
+
+- (void)queueDeletion:(const Transfer &)transfer {
+    auto info = transfer.pendingMagnet ? nullptr : transfer.handle.torrent_file();
+    if (!info) {
+        [_deletionFailures addObject:@"The torrent file list is unavailable."];
+        return;
+    }
+    int fd = ::open(transfer.destination.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        int reason = errno;
+        [_deletionFailures addObject:[NSString stringWithFormat:@"%@: %s",
+            string(transfer.destination), std::strerror(reason)]];
+        return;
+    }
+    NSFileHandle *directory = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
+    struct stat folder;
+    if (::fstat(fd, &folder) != 0 || folder.st_dev != transfer.device || folder.st_ino != transfer.inode) {
+        [_deletionFailures addObject:[NSString stringWithFormat:@"The download folder changed: %@",
+            string(transfer.destination)]];
+        return;
+    }
+    _pendingDeletions.push_back({transfer.handle, transfer.destination, info, directory});
+}
+
 - (void)remove:(NSString *)identifier deleteFiles:(BOOL)deleteFiles {
     auto it = _transfers.find(identifier.UTF8String);
     if (it == _transfers.end()) return;
     auto &transfer = it->second;
-    if (deleteFiles) {
-        // A reimport can have the same hash but a different handle and folder.
-        _pendingDeletions.push_back({transfer.handle, transfer.destination,
-            transfer.pendingMagnet ? nullptr : transfer.handle.torrent_file()});
-    }
+    if (deleteFiles) [self queueDeletion:transfer];
     auto &session = transfer.pendingMagnet ? _metadataSession : _session;
     session->remove_torrent(transfer.handle);
     _transfers.erase(it);

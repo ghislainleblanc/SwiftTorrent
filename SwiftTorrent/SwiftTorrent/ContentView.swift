@@ -137,7 +137,7 @@ private struct TransferRow: View {
                     Button("Remove and Delete Files…", systemImage: "trash", role: .destructive) {
                         confirmingDeletion = true
                     }
-                    .disabled(transfer.recoveryHint != nil)
+                    .disabled(!transfer.canDeleteFiles)
                 } label: { Image(systemName: "ellipsis.circle") }
                 .menuStyle(.borderlessButton)
                 .fixedSize()

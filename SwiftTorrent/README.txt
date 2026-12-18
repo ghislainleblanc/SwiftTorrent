@@ -12,16 +12,20 @@ keeps downloaded files. Use Remove and Delete Files in the transfer menu to
 permanently delete that torrent's downloaded files after confirming. Swift Torrent
 removes the torrent's folder and its subfolders when they're empty or contain
 only Finder's .DS_Store file. It keeps unrelated files and folders. Deletion
-stops and reports an error if a payload path contains a symbolic link.
+stops and reports an error if a payload path contains a symbolic link or
+the download folder is moved or replaced while deletion is pending.
+If deletion fails as you quit, Swift Torrent reports it before closing.
 
 Closing the window keeps transfers running. Quitting stops them. Active
 transfers resume on the next launch and paused transfers stay paused.
-If Swift Torrent cannot read transfers.json, it leaves the saved list intact
-and disables imports until you repair or restore the file and relaunch.
+If Swift Torrent cannot read transfers.json or finds duplicate transfer IDs,
+it leaves the saved list intact and disables imports until you repair or
+restore the file and relaunch.
 If only one transfer fails to load, it stays visible as Restore failed.
 Add its original .torrent file or open its magnet link again to reuse the
 saved folder, pause state and counters. Remove Transfer keeps the files.
-File deletion stays disabled until Swift Torrent can verify the file list.
+File deletion stays disabled until Swift Torrent can verify the file list,
+including while a magnet link is fetching metadata.
 
 If Swift Torrent cannot save progress, it reports the error and continues
 checking active transfers. If saving fails on quit, transfers pause while
@@ -45,13 +49,15 @@ resumed past the fixed limit. Progress and counters are checkpointed every
 Supported: v1/v2/hybrid .torrent metadata, multi-file downloads, HTTP/HTTPS/UDP
 trackers, DHT, and peer exchange, with private-torrent restrictions enforced by
 libtorrent. Swift Torrent checks magnet metadata before allowing disk access.
-Both magnets and .torrent files reject symbolic-link payloads. Selective
-downloads, configurable destinations, and a background daemon are not included.
+Both magnets and .torrent files reject symbolic-link payloads. Swift Torrent
+rejects magnet links that select individual files. Use a link for the entire
+torrent to restore a transfer saved with a file selection. Configurable
+destinations and a background daemon are not included.
 
 Tests
 
 Use Product > Test in Xcode for Swift Testing unit tests and XCUIAutomation
-tests. UI tests use isolated temporary state and local-only networking.
+tests. Both use isolated temporary state and local-only networking in Debug.
 Run the real local transfer and ratio-stop fixture without public trackers:
 
     python3 Scripts/build_native.py --test-only

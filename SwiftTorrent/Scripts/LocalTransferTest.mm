@@ -95,7 +95,7 @@ static bool checkMagnet(libtorrent::session &seedSession, NSString *root, bool w
         [[NSData dataWithBytes:bytes.data() length:bytes.size()] writeToFile:resume atomically:YES];
         auto restored = [bridge add:magnet destination:download resumePath:resume
             paused:NO uploaded:0 downloaded:0 error:&error];
-        passed = [row[@"error"] containsString:@"Symbolic links"] && !restored
+        passed = [row[@"error"] containsString:@"Symbolic links"] && ![row[@"canDeleteFiles"] boolValue] && !restored
             && [error.localizedDescription containsString:@"Symbolic links"]
             && ![files fileExistsAtPath:[download stringByAppendingPathComponent:@"book"]];
     } else {
@@ -105,7 +105,8 @@ static bool checkMagnet(libtorrent::session &seedSession, NSString *root, bool w
         auto other = [bridge add:[NSData dataWithBytes:mismatch.data() length:mismatch.size()]
             destination:download resumePath:resume paused:YES uploaded:0 downloaded:0 error:&error];
         auto pending = snapshot(bridge, std::chrono::steady_clock::now());
-        if (!other || [pending[@"downloaded"] longLongValue] != 0 || [pending[@"total"] longLongValue] != 0)
+        if (!other || [pending[@"canDeleteFiles"] boolValue] || [bridge canDeleteFilesForIdentifier:other]
+                || [pending[@"downloaded"] longLongValue] != 0 || [pending[@"total"] longLongValue] != 0)
             return false;
         [bridge remove:other deleteFiles:NO];
         // Supply only the matching upload count. The download count must come from disk.
@@ -118,6 +119,8 @@ static bool checkMagnet(libtorrent::session &seedSession, NSString *root, bool w
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         passed = [restored isEqual:identifier] && [row[@"downloaded"] unsignedLongLongValue] == payload.length
+            && [row[@"canDeleteFiles"] boolValue] && [current[@"canDeleteFiles"] boolValue]
+            && [bridge canDeleteFilesForIdentifier:restored]
             && [current[@"downloaded"] unsignedLongLongValue] == payload.length
             && [current[@"ratioStopped"] boolValue]
             && [[NSData dataWithContentsOfFile:[download stringByAppendingPathComponent:@"book/file"]] isEqual:payload];
@@ -166,10 +169,22 @@ int main() {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         TorrentBridge *bridge = [[TorrentBridge alloc] initWithLocalOnly:YES];
         NSError *error = nil;
+        // A whole-torrent import must override selection saved by an older client.
+        NSString *resume = [root stringByAppendingPathComponent:@"resume"];
+        auto legacy = lt::load_torrent_buffer(encoded);
+        legacy.info_hashes = legacy.ti->info_hashes();
+        legacy.save_path = download.UTF8String;
+        legacy.file_priorities = {lt::dont_download};
+        legacy.piece_priorities.assign(4, lt::dont_download);
+        legacy.flags |= lt::torrent_flags::default_dont_download;
+        legacy.total_uploaded = 1;
+        auto bytes = lt::write_resume_data_buf(legacy);
+        if (![[NSData dataWithBytes:bytes.data() length:bytes.size()] writeToFile:resume atomically:YES]) return 1;
         NSString *identifier = [bridge add:[NSData dataWithBytes:encoded.data() length:encoded.size()]
-            destination:download resumePath:[root stringByAppendingPathComponent:@"resume"]
+            destination:download resumePath:resume
             paused:NO uploaded:0 downloaded:0 error:&error];
-        bool stallChecked = identifier && checkStall(bridge, identifier);
+        bool stallChecked = identifier && checkStall(bridge, identifier)
+            && [snapshot(bridge, std::chrono::steady_clock::now())[@"uploaded"] longLongValue] == 1;
         if (!stallChecked) NSLog(@"Stall detection or pause/resume reset failed.");
         bool complete = false;
         bool warned = false;
