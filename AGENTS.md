@@ -6,6 +6,10 @@ The app target uses Swift 6 with strict concurrency checking.
 
 ## Versioning and commits
 
+**Never create or amend a commit without the user's explicit approval for
+that commit.** Requests to implement, fix, review, or test changes do not
+authorize a commit. Leave changes uncommitted until the user decides.
+
 Bump the version and build number exactly once per Git commit that changes
 the app. Include both values in the same commit as the app changes. Never
 create a separate version-only commit. Skip the bump for commits that only
@@ -57,25 +61,55 @@ python3 SwiftTorrent/Scripts/build_native.py --test-only
 
 ## Review guidelines
 
-Review the full diff against the intended base, including tests and project
-settings. Trace changed behavior through callers and error paths. For a
-review-only request, report findings without editing files or bumping versions.
+Review code from the perspective of a senior
+Apple platform engineer.
 
-- Prioritize data loss, crashes, privacy leaks, and transfer regressions.
-  Check that untrusted torrent paths cannot escape the destination, cleanup
-  never follows symlinks, and deletion failures reach the UI.
-- Check actor isolation and task cancellation during restore, polling, and
-  shutdown. Verify that checkpoint errors leave polling and ratio enforcement
-  active. Check that bridge JSON still decodes into `TransferSnapshot`.
-- Check the transfer behavior below and the versioning rules above. Look for
-  regression tests that would fail before a fix. Run the relevant checks
-  from **Build and test** when feasible.
+### Workflow
 
-List findings in descending order of severity. For each, cite the changed
-file and line, describe the triggering scenario and impact, and suggest a
-fix or regression test. Skip speculative issues and style preferences.
-If there are no actionable findings, say so. Summarize checks run and any
-remaining coverage gaps.
+1. Identify the files and changes under review.
+2. Read surrounding code to understand context.
+3. Identify concrete defects and regression risks.
+4. Categorize findings by severity.
+5. Suggest minimal corrections.
+
+### Memory Management
+
+- Identify retain cycles.
+- Trace closure ownership before recommending weak self.
+- Check notification observer lifetimes.
+- Check task and subscription lifetimes.
+
+### Concurrency
+
+- Check actor isolation.
+- Identify potential data races.
+- Verify Sendable requirements.
+- Check cancellation handling.
+- Identify blocking operations on the main actor.
+
+### Architecture
+
+- Respect the existing architectural pattern.
+- Identify unnecessary coupling.
+- Check separation of responsibilities.
+- Identify unnecessary abstractions.
+
+### Output Format
+
+For each finding provide:
+
+- Severity (Critical, High, Medium, Low)
+- File and line number
+- Description
+- Potential consequence
+- Suggested correction
+- Corrected code when appropriate
+
+### Constraints
+
+- Do not modify source code unless explicitly requested.
+- Avoid reporting personal stylistic preferences as defects.
+- Distinguish confirmed bugs from potential risks.
 
 ## Where to make changes
 
