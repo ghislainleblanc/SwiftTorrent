@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct TransferSnapshot: Codable, Identifiable, Sendable {
@@ -14,6 +15,7 @@ struct TransferSnapshot: Codable, Identifiable, Sendable {
     var ratioStopped: Bool
     var error: String
     var unavailablePieces: Int = 0
+    var recoveryHint: String?
 }
 
 struct TransferRecord: Codable, Identifiable, Sendable {
@@ -27,14 +29,19 @@ struct TransferRecord: Codable, Identifiable, Sendable {
 }
 
 enum TransferFailure: LocalizedError {
-    case invalidFile, duplicate
+    case invalidFile, duplicate, mismatchedMetadata
+    case manifestUnavailable(String)
     case deletionFailed(String)
+    case checkpointFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .invalidFile: "Choose a readable .torrent file smaller than 16 MB."
         case .duplicate: "This torrent is already in your list."
+        case .mismatchedMetadata: "The saved metadata doesn’t match this transfer."
+        case .manifestUnavailable(let reason): "Swift Torrent couldn’t load transfers.json. Your saved list was left untouched.\n\(reason)"
         case .deletionFailed(let reason): "Swift Torrent couldn’t finish deleting the torrent’s files.\n\(reason)"
+        case .checkpointFailed(let reason): "Swift Torrent couldn’t save transfer progress.\n\(reason)"
         }
     }
 }
@@ -46,12 +53,15 @@ protocol TorrentEngine: Sendable {
     func setPaused(_ paused: Bool, id: String) async throws
     func remove(_ id: String, deleteFiles: Bool) async throws
     func takeDeletionFailure() async -> TransferFailure?
+    func takeCheckpointFailure() async -> TransferFailure?
     func destination(for id: String) async -> URL?
     func shutdown() async throws
+    func quitWithoutSaving() async
 }
 
 extension TorrentEngine {
     func takeDeletionFailure() async -> TransferFailure? { nil }
+    func takeCheckpointFailure() async -> TransferFailure? { nil }
 
     func updates() -> AsyncStream<Result<[TransferSnapshot], Error>> {
         AsyncStream { continuation in
@@ -60,6 +70,9 @@ extension TorrentEngine {
                     do { continuation.yield(.success(try await snapshots())) }
                     catch { continuation.yield(.failure(error)) }
                     if let failure = await takeDeletionFailure() {
+                        continuation.yield(.failure(failure))
+                    }
+                    if let failure = await takeCheckpointFailure() {
                         continuation.yield(.failure(failure))
                     }
 
@@ -82,8 +95,10 @@ actor LibtorrentEngine: TorrentEngine {
     private let root: URL
     private let downloads: URL
     private var records: [TransferRecord] = []
+    private var failedRestores: [String: String] = [:]
     private var tick = 0
-    private var stopped = false
+    private enum Phase { case awaitingRestore, ready, quitting, stopped }
+    private var phase = Phase.awaitingRestore
 
     init(root: URL, downloads: URL, localOnly: Bool = false) {
         bridge = TorrentBridge(localOnly: localOnly)
@@ -102,31 +117,39 @@ actor LibtorrentEngine: TorrentEngine {
     }
 
     func restore() throws {
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        guard FileManager.default.fileExists(atPath: manifest.path) else { return }
+        guard phase == .awaitingRestore else { return }
+        do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            do {
+                records = try JSONDecoder().decode([TransferRecord].self, from: Data(contentsOf: manifest))
+            } catch CocoaError.fileReadNoSuchFile {
+                records = []
+            }
+        } catch {
+            throw TransferFailure.manifestUnavailable(error.localizedDescription)
+        }
 
-        records = try JSONDecoder().decode([TransferRecord].self, from: Data(contentsOf: manifest))
-        var failures: [String] = []
-
+        // A bad individual torrent must not stop the other records from running.
+        phase = .ready
         for record in records {
             do {
+                guard !record.id.contains("/") else { throw TransferFailure.mismatchedMetadata }
                 let source = try record.magnetURL.map { Data($0.absoluteString.utf8) }
                     ?? Data(contentsOf: metadata(record.id))
+                guard try bridge.inspect(source) == record.id else { throw TransferFailure.mismatchedMetadata }
                 _ = try bridge.add(source,
                     destination: record.destination.path, resumePath: resume(record.id).path,
                     paused: record.paused || record.ratioStopped,
                     uploaded: record.uploaded, downloaded: record.downloaded)
-            } catch { failures.append(error.localizedDescription) }
-        }
-
-        if !failures.isEmpty {
-            throw NSError(domain: "SwiftTorrent", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: failures.joined(separator: "\n")])
+            } catch {
+                failedRestores[record.id] = error.localizedDescription
+            }
         }
     }
 
     func add(_ url: URL) throws {
-        guard !stopped else { return }
+        guard phase != .stopped && phase != .quitting else { return }
+        guard phase == .ready else { throw TransferFailure.manifestUnavailable("Restore the list before adding transfers.") }
         let isMagnet = url.scheme?.lowercased() == "magnet"
         guard isMagnet || (url.isFileURL && url.pathExtension.lowercased() == "torrent") else {
             throw TransferFailure.invalidFile
@@ -144,7 +167,11 @@ actor LibtorrentEngine: TorrentEngine {
             data = try Data(contentsOf: url)
         }
         let id = try bridge.inspect(data)
-        guard !records.contains(where: { $0.id == id }) else { throw TransferFailure.duplicate }
+        if let index = records.firstIndex(where: { $0.id == id }) {
+            guard failedRestores[id] != nil else { throw TransferFailure.duplicate }
+            try repair(index, data: data, magnet: isMagnet ? url : nil)
+            return
+        }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
         // An exclusively created folder protects existing Downloads contents.
@@ -170,9 +197,27 @@ actor LibtorrentEngine: TorrentEngine {
         }
     }
 
-    func snapshots() throws -> [TransferSnapshot] {
-        guard !stopped else { return [] }
+    private func repair(_ index: Int, data: Data, magnet: URL?) throws {
+        let record = records[index]
+        let id = record.id
+        // Keep the original folder, counters and pause policy. Start only after
+        // both the replacement source and its manifest entry are durable.
+        _ = try bridge.add(data, destination: record.destination.path, resumePath: resume(id).path,
+            paused: true, uploaded: record.uploaded, downloaded: record.downloaded)
+        do {
+            if magnet == nil { try data.write(to: metadata(id), options: .atomic) }
+            records[index].magnetURL = magnet
+            try save()
+        } catch {
+            records[index] = record
+            bridge.remove(id, deleteFiles: false)
+            throw error
+        }
+        failedRestores[id] = nil
+        if !record.paused && !record.ratioStopped { bridge.setPaused(false, identifier: id) }
+    }
 
+    private func readSnapshots() throws -> (values: [TransferSnapshot], policyChanged: Bool) {
         var values = try JSONDecoder().decode([TransferSnapshot].self, from: bridge.snapshots())
         var policyChanged = false
 
@@ -190,6 +235,22 @@ actor LibtorrentEngine: TorrentEngine {
             records[recordIndex].uploaded = values[index].uploaded
         }
 
+        for record in records {
+            guard let reason = failedRestores[record.id] else { continue }
+            values.append(TransferSnapshot(id: record.id, name: record.destination.lastPathComponent,
+                progress: 0, downloaded: record.downloaded, uploaded: record.uploaded,
+                downloadRate: 0, uploadRate: 0, total: 0, status: "Restore failed", paused: true,
+                ratioStopped: record.ratioStopped, error: reason,
+                recoveryHint: record.magnetURL == nil
+                    ? "Add the original .torrent file again to restore this transfer."
+                    : "Open the original magnet link again to restore this transfer."))
+        }
+        return (values, policyChanged)
+    }
+
+    func snapshots() throws -> [TransferSnapshot] {
+        guard phase == .ready else { return [] }
+        let (values, policyChanged) = try readSnapshots()
         tick += 1
         if tick % 10 == 0 || policyChanged {
             try save()
@@ -199,7 +260,7 @@ actor LibtorrentEngine: TorrentEngine {
     }
 
     func setPaused(_ paused: Bool, id: String) throws {
-        guard let index = records.firstIndex(where: { $0.id == id }),
+        guard phase == .ready, failedRestores[id] == nil, let index = records.firstIndex(where: { $0.id == id }),
               !records[index].ratioStopped else { return }
 
         let previous = records[index].paused
@@ -211,18 +272,32 @@ actor LibtorrentEngine: TorrentEngine {
     }
 
     func remove(_ id: String, deleteFiles: Bool) throws {
-        guard !stopped, let index = records.firstIndex(where: { $0.id == id }) else { return }
+        guard phase == .ready, let index = records.firstIndex(where: { $0.id == id }) else { return }
+        if deleteFiles && failedRestores[id] != nil {
+            throw TransferFailure.deletionFailed("Restore the transfer first so Swift Torrent can identify its files.")
+        }
         let previous = records
         records.remove(at: index)
         do { try save() } catch { records = previous; throw error }
 
         bridge.remove(id, deleteFiles: deleteFiles)
-        try? FileManager.default.removeItem(at: metadata(id))
-        try? FileManager.default.removeItem(at: resume(id))
+        failedRestores[id] = nil
+        // A damaged state entry may be a directory. Never delete it recursively.
+        if !id.contains("/") {
+            for url in [metadata(id), resume(id)] {
+                url.withUnsafeFileSystemRepresentation { path in
+                    if let path { _ = unlink(path) }
+                }
+            }
+        }
     }
 
     func takeDeletionFailure() async -> TransferFailure? {
         bridge.takeDeletionFailures().map(TransferFailure.deletionFailed)
+    }
+
+    func takeCheckpointFailure() async -> TransferFailure? {
+        bridge.takeCheckpointFailures().map(TransferFailure.checkpointFailed)
     }
 
     func destination(for id: String) -> URL? {
@@ -230,11 +305,29 @@ actor LibtorrentEngine: TorrentEngine {
     }
 
     func shutdown() throws {
-        guard !stopped else { return }
+        guard phase != .stopped else { return }
+        if phase != .awaitingRestore {
+            phase = .quitting
+            var failures: [String] = []
+            do {
+                _ = try readSnapshots()
+                try save()
+            } catch {
+                failures.append(error.localizedDescription)
+            }
+            if let reason = bridge.checkpointForShutdown() { failures.append(reason) }
+            if !failures.isEmpty { throw TransferFailure.checkpointFailed(failures.joined(separator: "\n")) }
+        }
+        close()
+    }
 
-        _ = try snapshots()
-        try save()
-        stopped = true
-        bridge.shutdown()
+    func quitWithoutSaving() {
+        close()
+    }
+
+    private func close() {
+        guard phase != .stopped else { return }
+        phase = .stopped
+        bridge.close()
     }
 }

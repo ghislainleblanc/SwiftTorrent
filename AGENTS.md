@@ -6,9 +6,17 @@ The app target uses Swift 6 with strict concurrency checking.
 
 ## Versioning and commits
 
-Automatically bump the version once per completed set of app changes. Edit
-only the `SwiftTorrent` app target in `SwiftTorrent/SwiftTorrent.xcodeproj/project.xcproj`.
-Leave the test targets' versions unchanged.
+Bump the version and build number exactly once per Git commit that changes
+the app. Include both values in the same commit as the app changes. Never
+create a separate version-only commit. Skip the bump for commits that only
+change documentation, instructions, tests, or development tooling.
+
+Use the commit's parent as the baseline. Multiple fixes, follow-up requests,
+and amendments to the same commit share one bump. If the bump is already
+present, reuse it. If the scope changes, recompute it from the same baseline.
+Edit only the `SwiftTorrent` app target in
+`SwiftTorrent/SwiftTorrent.xcodeproj/project.xcproj`. Leave the test targets'
+versions unchanged.
 
 - **New features** increment the minor component of `MARKETING_VERSION` and
   drop any patch component (`1.1` → `1.2`, `1.1.2` → `1.2`). Use this rule
@@ -18,9 +26,9 @@ Leave the test targets' versions unchanged.
 - **Every new version** increments `CURRENT_PROJECT_VERSION` by exactly 1.
   Never reset the build number when the minor version changes.
 
-Verify both values in the diff and commit them together in a dedicated Git
-commit before finishing the task. Include the new version and build number
-in the commit message, for example `Bump version to 1.4 (build 6)`.
+Verify both values in the diff against the parent before committing. Describe
+the app changes and include the version and build number in the commit
+message, for example `Fix transfer recovery in 1.3.2 (build 6)`.
 
 ## Build and test
 

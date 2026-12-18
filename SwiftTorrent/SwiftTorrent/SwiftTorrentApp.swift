@@ -38,7 +38,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateTask?.cancel()
 
         Task {
-            await store.shutdown()
+            await store.shutdown { reason in
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Couldn’t save all transfers before quitting"
+                alert.informativeText = "\(reason)\n\nTransfers are paused. Quitting now may lose recent progress."
+                alert.addButton(withTitle: "Retry")
+                alert.addButton(withTitle: "Quit Anyway").hasDestructiveAction = true
+                return alert.runModal() != .alertSecondButtonReturn
+            }
             sender.reply(toApplicationShouldTerminate: true)
         }
 

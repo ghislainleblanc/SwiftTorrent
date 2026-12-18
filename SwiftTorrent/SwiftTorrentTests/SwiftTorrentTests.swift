@@ -31,6 +31,34 @@ struct SwiftTorrentTests {
         Issue.record("Updates stopped after an error")
     }
 
+    @MainActor @Test func failedRestorePreservesManifestThroughPollingAndQuit() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        let manifest = root.appendingPathComponent("transfers.json")
+        let damaged = Data("[{\"id\":\"truncated\"".utf8)
+        try damaged.write(to: manifest)
+        let engine = LibtorrentEngine(root: root, downloads: root, localOnly: true)
+        let store = TransferStore(engine: engine)
+        let magnet = try #require(URL(string: "magnet:?xt=urn:btih:0123456789012345678901234567890123456789"))
+        await store.open([magnet])
+        let task = Task { await store.run() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while store.errorMessage == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        task.cancel()
+        await task.value
+        #expect(!store.isReady)
+        #expect(store.errorMessage?.contains("transfers.json") == true)
+        for _ in 0..<10 { await store.refresh() }
+        #expect(try Data(contentsOf: manifest) == damaged)
+        await #expect(throws: TransferFailure.self) { try await engine.add(magnet) }
+        try await engine.shutdown()
+        #expect(try Data(contentsOf: manifest) == damaged)
+    }
+
     @Test func magnetImportsAndRestoresWithoutMetadata() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let root = directory.appendingPathComponent("state")
@@ -52,6 +80,8 @@ struct SwiftTorrentTests {
         } catch { #expect(error is TransferFailure) }
         try await engine.setPaused(true, id: row.id)
         try await engine.shutdown()
+        // A toggle queued behind shutdown must not touch the session or manifest.
+        try await engine.setPaused(false, id: row.id)
 
         let restored = LibtorrentEngine(root: root, downloads: downloads, localOnly: true)
         try await restored.restore()
@@ -170,7 +200,9 @@ struct SwiftTorrentTests {
         try await stopped.shutdown()
     }
 
-    enum ExtraContent: CaseIterable { case none, hiddenFile, unrelatedFolder, symlink }
+    enum ExtraContent: CaseIterable {
+        case none, hiddenFile, unrelatedFolder, symlink, linkedRoot, linkedParent, linkedFile
+    }
 
     @Test(arguments: ExtraContent.allCases)
     func deleteFilesCleansNestedFoldersWithFinderMetadata(extra: ExtraContent) async throws {
@@ -195,6 +227,23 @@ struct SwiftTorrentTests {
         let nested = destination.appendingPathComponent("book/sub")
         try files.createDirectory(at: nested, withIntermediateDirectories: true)
         let payload = nested.appendingPathComponent("test.txt")
+        if extra == .linkedRoot || extra == .linkedParent || extra == .linkedFile {
+            let outside = directory.appendingPathComponent("unrelated")
+            let folder = extra == .linkedRoot ? outside.appendingPathComponent("book/sub") : outside
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            let original = folder.appendingPathComponent("test.txt")
+            try Data([7]).write(to: original)
+            let link = extra == .linkedRoot ? destination : (extra == .linkedParent ? nested : payload)
+            let target = extra == .linkedFile ? original : outside
+            if files.fileExists(atPath: link.path) { try files.removeItem(at: link) }
+            try files.createSymbolicLink(at: link, withDestinationURL: target)
+            try await engine.remove(id, deleteFiles: true)
+            try await engine.shutdown()
+            #expect(await engine.takeDeletionFailure() != nil)
+            #expect(try Data(contentsOf: original) == Data([7]))
+            #expect(try files.destinationOfSymbolicLink(atPath: link.path) == target.path)
+            return
+        }
         try Data([0]).write(to: payload)
         try Data([1]).write(to: destination.appendingPathComponent(".DS_Store"))
         let finderFile = nested.appendingPathComponent(".DS_Store")
@@ -216,7 +265,7 @@ struct SwiftTorrentTests {
         #expect(!files.fileExists(atPath: payload.path))
         #expect(files.fileExists(atPath: destination.path) == (extra != .none))
         switch extra {
-        case .none: break
+        case .none, .linkedRoot, .linkedParent, .linkedFile: break
         case .hiddenFile:
             #expect(try Data(contentsOf: hiddenFile) == Data([2]))
             #expect(files.fileExists(atPath: finderFile.path))
@@ -227,6 +276,116 @@ struct SwiftTorrentTests {
             #expect(try files.destinationOfSymbolicLink(atPath: finderFile.path) == torrent.path)
             #expect(try Data(contentsOf: torrent) == metadata)
         }
+    }
+
+    @Test func missingMetadataCanBeRepairedOrRemovedWithoutLosingFiles() async throws {
+        let fixture = try CheckpointFixture()
+        defer { fixture.cleanup() }
+        let original = fixture.engine()
+        try await original.restore()
+        try await original.add(fixture.torrent)
+        let id = try #require(try await original.snapshots().first?.id)
+        let destination = try #require(await original.destination(for: id))
+        try await original.setPaused(true, id: id)
+        try await original.shutdown()
+
+        let files = FileManager.default
+        let metadata = fixture.root.appendingPathComponent(id + ".torrent")
+        try files.removeItem(at: metadata)
+        let payload = destination.appendingPathComponent("test.txt")
+        try Data([42]).write(to: payload)
+        var records = try JSONDecoder().decode([TransferRecord].self, from: Data(contentsOf: fixture.manifest))
+        records[0].downloaded = 123
+        records[0].uploaded = 45
+        try JSONEncoder().encode(records).write(to: fixture.manifest)
+
+        let engine = fixture.engine()
+        try await engine.restore()
+        let failed = try #require(try await engine.snapshots().first)
+        #expect(failed.id == id && failed.recoveryHint != nil)
+        #expect(!failed.error.isEmpty)
+        await #expect(throws: TransferFailure.self) { try await engine.remove(id, deleteFiles: true) }
+        try await engine.add(fixture.torrent)
+        let repaired = try #require(try await engine.snapshots().first)
+        #expect(repaired.recoveryHint == nil && repaired.paused)
+        #expect(repaired.downloaded == 123 && repaired.uploaded == 45)
+        #expect(await engine.destination(for: id) == destination)
+        #expect(try Data(contentsOf: metadata) == Data(contentsOf: fixture.torrent))
+        try await engine.shutdown()
+
+        try Data("broken".utf8).write(to: metadata)
+        let relaunched = fixture.engine()
+        try await relaunched.restore()
+        #expect(try await relaunched.snapshots().first?.recoveryHint != nil)
+        try await relaunched.remove(id, deleteFiles: false)
+        #expect(try await relaunched.snapshots().isEmpty)
+        #expect(try Data(contentsOf: payload) == Data([42]))
+        try await relaunched.shutdown()
+    }
+
+    @Test func resumeWriteFailureReachesUpdatesAndQuitCanRetry() async throws {
+        let fixture = try CheckpointFixture()
+        defer { fixture.cleanup() }
+        let engine = fixture.engine()
+        try await engine.restore()
+        try await engine.add(fixture.torrent)
+        let id = try #require(try await engine.snapshots().first?.id)
+        let resume = fixture.root.appendingPathComponent(id + ".resume")
+        try fixture.blockWrite(to: resume)
+        try await engine.setPaused(true, id: id)
+        var reported = false
+        var continued = false
+        for await update in engine.updates().prefix(6) {
+            switch update {
+            case .failure(TransferFailure.checkpointFailed): reported = true
+            case .failure(let error): Issue.record(error)
+            case .success(let rows):
+                if reported && rows.first?.paused == true { continued = true }
+            }
+            if continued { break }
+        }
+        #expect(reported && continued)
+        await #expect(throws: TransferFailure.self) { try await engine.shutdown() }
+        try FileManager.default.removeItem(at: resume)
+        try await engine.shutdown()
+        #expect(try !Data(contentsOf: resume).isEmpty)
+    }
+
+    @MainActor @Test func quitRetriesBothSavesWhenManifestIsBlocked() async throws {
+        let fixture = try CheckpointFixture()
+        defer { fixture.cleanup() }
+        let engine = fixture.engine()
+        try await engine.restore()
+        try await engine.add(fixture.torrent)
+        let id = try #require(try await engine.snapshots().first?.id)
+        let resume = fixture.root.appendingPathComponent(id + ".resume")
+        try FileManager.default.removeItem(at: fixture.manifest)
+        try fixture.blockWrite(to: fixture.manifest)
+        let store = TransferStore(engine: engine)
+        var attempts = 0
+        await store.shutdown { reason in
+            attempts += 1
+            #expect(reason.contains("transfers.json"))
+            #expect(FileManager.default.fileExists(atPath: resume.path))
+            try? FileManager.default.removeItem(at: fixture.manifest)
+            return attempts == 1
+        }
+        #expect(attempts == 1)
+        let records = try JSONDecoder().decode([TransferRecord].self, from: Data(contentsOf: fixture.manifest))
+        #expect(records.map(\.id) == [id])
+    }
+
+    @MainActor @Test func quitAnywayRequiresExplicitChoice() async {
+        let engine = FakeEngine()
+        let store = TransferStore(engine: engine)
+        await engine.failShutdown()
+        var asked = false
+        await store.shutdown { _ in
+            asked = true
+            return false
+        }
+        #expect(asked)
+        #expect(await engine.forcedQuit)
     }
 
     @Test func engineRejectsInvalidMetadata() async throws {
@@ -244,6 +403,32 @@ struct SwiftTorrentTests {
         #expect(try await engine.snapshots().isEmpty)
         try await engine.shutdown()
     }
+}
+
+private struct CheckpointFixture {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    var root: URL { directory.appendingPathComponent("state") }
+    var manifest: URL { root.appendingPathComponent("transfers.json") }
+    var torrent: URL { directory.appendingPathComponent("fixture.torrent") }
+
+    init() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var metadata = Data("d4:infod6:lengthi1e4:name8:test.txt12:piece lengthi16384e6:pieces20:".utf8)
+        metadata.append(Data(repeating: 0, count: 20))
+        metadata.append(Data("ee".utf8))
+        try metadata.write(to: torrent)
+    }
+
+    func engine() -> LibtorrentEngine {
+        LibtorrentEngine(root: root, downloads: directory, localOnly: true)
+    }
+
+    func blockWrite(to url: URL) throws {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        try Data([1]).write(to: url.appendingPathComponent("keep"))
+    }
+
+    func cleanup() { try? FileManager.default.removeItem(at: directory) }
 }
 
 private actor FakeEngine: TorrentEngine {
@@ -269,5 +454,11 @@ private actor FakeEngine: TorrentEngine {
     }
     func remove(_ id: String, deleteFiles: Bool) { rows.removeAll { $0.id == id } }
     func destination(for id: String) -> URL? { nil }
-    func shutdown() {}
+    private var shutdownFailure = false
+    private(set) var forcedQuit = false
+    func failShutdown() { shutdownFailure = true }
+    func shutdown() throws {
+        if shutdownFailure { throw TransferFailure.checkpointFailed("Disk full") }
+    }
+    func quitWithoutSaving() { forcedQuit = true }
 }

@@ -12,7 +12,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)remove:(NSString *)identifier deleteFiles:(BOOL)deleteFiles;
 - (nullable NSString *)takeDeletionFailures;
 - (void)checkpoint;
-- (void)shutdown;
+- (nullable NSString *)takeCheckpointFailures;
+- (nullable NSString *)checkpointForShutdown;
+- (void)close;
 @end
 
 NS_ASSUME_NONNULL_END

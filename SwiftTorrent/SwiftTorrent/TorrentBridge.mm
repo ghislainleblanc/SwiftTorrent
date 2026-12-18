@@ -1,5 +1,7 @@
 #import "TorrentBridge.h"
 #include <libtorrent/session.hpp>
+#include <libtorrent/disabled_disk_io.hpp>
+#include <libtorrent/disk_interface.hpp>
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/torrent_handle.hpp>
 #include <libtorrent/torrent_status.hpp>
@@ -10,17 +12,20 @@
 #include <libtorrent/hex.hpp>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
-#include <thread>
+#include <string_view>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace lt = libtorrent;
@@ -31,14 +36,39 @@ struct DownloadHealth {
     int unavailablePieces = 0;
 };
 
+// libtorrent folds payload into all_time_* on a timer. A pause or quit can
+// reset the session counters before that tick, so retain the observed deltas.
+struct PayloadCounter {
+    std::int64_t lifetime;
+    std::int64_t previous = 0;
+
+    void update(std::int64_t session, std::int64_t reported) {
+        auto delta = session >= previous ? session - previous : session;
+        previous = session;
+        auto room = std::numeric_limits<std::int64_t>::max() - lifetime;
+        lifetime = std::max(reported, lifetime + std::min(delta, room));
+    }
+};
+
 struct Transfer {
     lt::torrent_handle handle;
     std::string resumePath;
     std::string destination;
+    PayloadCounter uploaded;
+    PayloadCounter downloaded;
     bool ratioStopped = false;
+    std::unique_ptr<lt::add_torrent_params> pendingMagnet;
+    std::string metadataError;
     std::optional<Clock::time_point> idleSince;
     std::optional<Clock::time_point> incompleteSince;
     std::int64_t lastPayload = 0;
+
+    lt::torrent_status status() {
+        auto s = handle.status();
+        uploaded.update(s.total_payload_upload, s.all_time_upload);
+        downloaded.update(s.total_payload_download, s.all_time_download);
+        return s;
+    }
 
     void resetTimers() {
         idleSince.reset();
@@ -90,18 +120,30 @@ static std::string identifier(const lt::add_torrent_params &params) {
         : lt::aux::to_hex({hash.v1.data(), hash.v1.size()});
 }
 
-static lt::add_torrent_params parse(NSData *data) {
-    // Magnet sources are UTF-8 URLs; file sources are bencoded metadata.
-    std::string source((const char *)data.bytes, data.length);
-    if (source.rfind("magnet:", 0) == 0) return lt::parse_magnet_uri(source);
-    auto params = lt::load_torrent_buffer(lt::span<const char>((const char *)data.bytes, data.length));
-    auto info = params.ti;
-    // Payload paths must remain regular files beneath the destination.
-    const auto &files = info->layout();
+// A magnet may supply just one of the two hashes learned from hybrid metadata.
+static bool matchesSource(const lt::info_hash_t &source, const lt::info_hash_t &saved) {
+    return (source.has_v1() || source.has_v2())
+        && (!source.has_v1() || source.v1 == saved.v1)
+        && (!source.has_v2() || source.v2 == saved.v2);
+}
+
+static void validateLayout(const lt::torrent_info &info) {
+    const auto &files = info.layout();
     for (auto i : files.file_range()) {
         if (files.file_flags(i) & lt::file_storage::flag_symlink)
             throw std::runtime_error("Symbolic links in torrents are not supported.");
+        std::filesystem::path path(files.file_path(i));
+        if (path.empty() || path.is_absolute() || std::find(path.begin(), path.end(), "..") != path.end())
+            throw std::runtime_error("Invalid torrent file path.");
     }
+}
+
+static lt::add_torrent_params parse(NSData *data) {
+    // Magnet sources are UTF-8 URLs; file sources are bencoded metadata.
+    std::string_view source((const char *)data.bytes, data.length);
+    if (source.starts_with("magnet:")) return lt::parse_magnet_uri(source);
+    auto params = lt::load_torrent_buffer(lt::span<const char>((const char *)data.bytes, data.length));
+    validateLayout(*params.ti);
     return params;
 }
 
@@ -111,8 +153,27 @@ static void report(NSError **error, const std::exception &exception) {
 }
 
 struct PendingDeletion {
+    lt::torrent_handle handle;
     std::string destination;
     std::shared_ptr<const lt::torrent_info> info;
+
+    int removePayload(int root) const {
+        if (!info) return 0;
+        constexpr int flags = AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH;
+        const auto &files = info->layout();
+        for (auto i : files.file_range()) {
+            if (files.pad_file_at(i)) continue;
+            auto path = files.file_path(i);
+            struct stat entry;
+            if (::fstatat(root, path.c_str(), &entry, flags) != 0) {
+                if (errno == ENOENT) continue;
+                return errno;
+            }
+            if (!S_ISREG(entry.st_mode)) return S_ISLNK(entry.st_mode) ? ELOOP : EINVAL;
+            if (::unlinkat(root, path.c_str(), flags) != 0 && errno != ENOENT) return errno;
+        }
+        return 0;
+    }
 
     // Reverse path order puts each child before its parent. Leave directories
     // that aren't part of the torrent alone, even if they're empty.
@@ -123,6 +184,7 @@ struct PendingDeletion {
 
         const auto &files = info->layout();
         for (auto i : files.file_range()) {
+            if (files.pad_file_at(i)) continue;
             Path path = Path(files.file_path(i)).parent_path();
             if (path.is_absolute()) continue;
             while (!path.empty() && folders.insert(path).second) path = path.parent_path();
@@ -154,22 +216,18 @@ static int removeFinderMetadata(int root, const char *path) {
     return 0;
 }
 
-static int removeEmptyFolders(const PendingDeletion &deletion) {
+static int deleteFiles(const PendingDeletion &deletion) {
     const char *destination = deletion.destination.c_str();
-    if (::rmdir(destination) == 0) return 0;
-    if (errno != ENOTEMPTY) return errno;
-
     // Anchor all payload paths to the destination and never follow symlinks.
-    auto folders = deletion.payloadFolders();
     int root = ::open(destination, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     if (root < 0) return errno;
     constexpr int flags = AT_REMOVEDIR | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH;
-    int reason = 0;
-    for (const auto &folder : folders) {
+    int reason = deletion.removePayload(root);
+    for (const auto &folder : deletion.payloadFolders()) {
+        if (reason) break;
         reason = removeFinderMetadata(root, folder.c_str());
         if (!reason && ::unlinkat(root, folder.c_str(), flags) != 0) reason = errno;
         if (reason == ENOENT || reason == ENOTEMPTY) reason = 0;
-        if (reason) break;
     }
     if (!reason) reason = removeFinderMetadata(root, ".");
     ::close(root);
@@ -179,9 +237,11 @@ static int removeEmptyFolders(const PendingDeletion &deletion) {
 
 @implementation TorrentBridge {
     std::unique_ptr<lt::session> _session;
+    std::unique_ptr<lt::session> _metadataSession;
     std::map<std::string, Transfer> _transfers;
-    std::map<lt::torrent_handle, PendingDeletion> _pendingFolderRemovals;
+    std::vector<PendingDeletion> _pendingDeletions;
     NSMutableArray<NSString *> *_deletionFailures;
+    NSMutableArray<NSString *> *_checkpointFailures;
 }
 
 + (BOOL)shouldStopComplete:(BOOL)complete uploaded:(int64_t)uploaded downloaded:(int64_t)downloaded {
@@ -193,6 +253,7 @@ static int removeEmptyFolders(const PendingDeletion &deletion) {
 - (instancetype)initWithLocalOnly:(BOOL)localOnly {
     if ((self = [super init])) {
         _deletionFailures = [NSMutableArray array];
+        _checkpointFailures = [NSMutableArray array];
         lt::settings_pack settings;
         settings.set_int(lt::settings_pack::alert_mask, lt::alert_category::error | lt::alert_category::storage | lt::alert_category::status);
         settings.set_str(lt::settings_pack::listen_interfaces, localOnly ? "127.0.0.1:0" : "0.0.0.0:6881,[::]:6881");
@@ -210,6 +271,45 @@ static int removeEmptyFolders(const PendingDeletion &deletion) {
     catch (const std::exception &e) { report(error, e); return nil; }
 }
 
+// Even with payload requests disabled, initializing storage can create links.
+// Resolve magnets without disk I/O until the entire layout has been checked.
+- (lt::session &)metadataSession {
+    if (!_metadataSession) {
+        lt::session_params config(_session->get_settings());
+        config.disk_io_constructor = lt::disabled_disk_io_constructor;
+        config.settings.set_int(lt::settings_pack::alert_mask, 0);
+        config.settings.set_bool(lt::settings_pack::enable_upnp, false);
+        config.settings.set_bool(lt::settings_pack::enable_natpmp, false);
+        config.settings.set_str(lt::settings_pack::listen_interfaces,
+            config.settings.get_bool(lt::settings_pack::enable_dht) ? "0.0.0.0:0,[::]:0" : "127.0.0.1:0");
+        _metadataSession = std::make_unique<lt::session>(std::move(config));
+    }
+    return *_metadataSession;
+}
+
+- (void)resolveMagnet:(Transfer &)transfer {
+    auto info = transfer.handle.torrent_file();
+    if (!info) return;
+    try {
+        validateLayout(*info);
+        auto &params = *transfer.pendingMagnet;
+        params.ti = info;
+        params.info_hashes = info->info_hashes();
+        std::vector<lt::peer_info> peers;
+        transfer.handle.get_peer_info(peers);
+        for (const auto &peer : peers) params.peers.push_back(peer.remote_endpoint());
+        bool paused = bool(transfer.handle.flags() & lt::torrent_flags::paused);
+        auto handle = _session->add_torrent(params);
+        _metadataSession->remove_torrent(transfer.handle);
+        transfer.handle = handle;
+        transfer.pendingMagnet.reset();
+        if (!paused) handle.resume();
+    } catch (const std::exception &e) {
+        transfer.handle.pause();
+        transfer.metadataError = e.what();
+    }
+}
+
 - (NSString *)add:(NSData *)metadata destination:(NSString *)destination resumePath:(NSString *)resumePath paused:(BOOL)paused uploaded:(int64_t)uploaded downloaded:(int64_t)downloaded error:(NSError **)error {
     try {
         auto params = parse(metadata);
@@ -222,39 +322,69 @@ static int removeEmptyFolders(const PendingDeletion &deletion) {
         if (resume) {
             lt::error_code ec;
             auto restored = lt::read_resume_data(lt::span<const char>((const char *)resume.bytes, resume.length), ec);
-            if (!ec && restored.info_hashes == hashes) params = std::move(restored);
+            if (!ec && matchesSource(hashes, restored.info_hashes)
+                    && (!restored.ti || matchesSource(restored.info_hashes, restored.ti->info_hashes()))) {
+                params = std::move(restored);
+            }
         }
 
         params.total_uploaded = std::max(params.total_uploaded, uploaded);
         params.total_downloaded = std::max(params.total_downloaded, downloaded);
         if (info) params.ti = info;
+        else if (params.ti) validateLayout(*params.ti);
+        // This app never renames files. Use only the paths we just validated.
+        params.renamed_files.clear();
+        params.part_file_dir.clear();
         params.save_path = destination.UTF8String;
         params.flags &= ~lt::torrent_flags::auto_managed;
         params.flags |= lt::torrent_flags::paused | lt::torrent_flags::duplicate_is_error;
 
-        auto handle = _session->add_torrent(params);
+        std::unique_ptr<lt::add_torrent_params> pending;
+        if (!params.ti) {
+            pending = std::make_unique<lt::add_torrent_params>(params);
+            params.flags |= lt::torrent_flags::upload_mode;
+        }
+        auto &session = pending ? [self metadataSession] : *_session;
+        auto handle = session.add_torrent(params);
         auto status = handle.status();
         bool reached = [TorrentBridge shouldStopComplete:status.is_seeding uploaded:status.all_time_upload downloaded:status.all_time_download];
-        _transfers.emplace(key, Transfer{handle, resumePath.UTF8String, params.save_path, reached});
+        _transfers.emplace(key, Transfer{handle, resumePath.UTF8String, params.save_path,
+            {params.total_uploaded}, {params.total_downloaded}, reached, std::move(pending)});
         if (!paused && !reached) handle.resume();
 
         return string(key);
     } catch (const std::exception &e) { report(error, e); return nil; }
 }
 
-- (void)finishDeletion:(const lt::torrent_handle &)handle error:(const lt::error_code &)error {
-    auto folder = _pendingFolderRemovals.extract(handle);
-    // libtorrent can delete the payload but fail to remove a nonempty subfolder.
-    if (error && error != boost::system::errc::directory_not_empty) {
-        [_deletionFailures addObject:string(error.message())];
-        return;
-    }
+- (void)finishDeletions {
+    // remove_torrent returns before outstanding disk jobs release the handle.
+    std::erase_if(_pendingDeletions, [&](const PendingDeletion &deletion) {
+        if (deletion.handle.is_valid()) return false;
+        int reason = deleteFiles(deletion);
+        if (reason && reason != ENOENT && reason != ENOTEMPTY) {
+            [_deletionFailures addObject:[NSString stringWithFormat:@"%@: %s",
+                string(deletion.destination), std::strerror(reason)]];
+        }
+        return true;
+    });
+}
 
-    if (folder.empty()) return;
-    int reason = removeEmptyFolders(folder.mapped());
-    if (reason && reason != ENOENT && reason != ENOTEMPTY) {
-        [_deletionFailures addObject:[NSString stringWithFormat:@"%@: %s",
-            string(folder.mapped().destination), std::strerror(reason)]];
+- (void)recordFailure:(NSString *)reason forTransfer:(const Transfer &)transfer {
+    [_checkpointFailures addObject:[NSString stringWithFormat:@"%@ — %@",
+        string(transfer.destination).lastPathComponent, reason]];
+}
+
+- (void)writeResume:(lt::add_torrent_params &)params forTransfer:(const Transfer &)transfer {
+    try {
+        params.total_uploaded = std::max(params.total_uploaded, transfer.uploaded.lifetime);
+        params.total_downloaded = std::max(params.total_downloaded, transfer.downloaded.lifetime);
+        auto bytes = lt::write_resume_data_buf(params);
+        NSData *data = [NSData dataWithBytes:bytes.data() length:bytes.size()];
+        NSError *error = nil;
+        if (![data writeToFile:string(transfer.resumePath) options:NSDataWritingAtomic error:&error])
+            [self recordFailure:error.localizedDescription forTransfer:transfer];
+    } catch (const std::exception &e) {
+        [self recordFailure:string(e.what()) forTransfer:transfer];
     }
 }
 
@@ -263,21 +393,17 @@ static int removeEmptyFolders(const PendingDeletion &deletion) {
     _session->pop_alerts(&alerts);
 
     for (auto *alert : alerts) {
-        if (auto *saved = lt::alert_cast<lt::save_resume_data_alert>(alert)) {
-            for (auto &[key, transfer] : _transfers) {
-                if (transfer.handle != saved->handle) continue;
-
-                auto bytes = lt::write_resume_data_buf(saved->params);
-                NSData *data = [NSData dataWithBytes:bytes.data() length:bytes.size()];
-                [data writeToFile:string(transfer.resumePath) atomically:YES];
-            }
-        } else if (auto *deleted = lt::alert_cast<lt::torrent_deleted_alert>(alert)) {
-            [self finishDeletion:deleted->handle error:lt::error_code{}];
-        } else if (auto *failed = lt::alert_cast<lt::torrent_delete_failed_alert>(alert)) {
-            // An empty error means there was no storage, as with a magnet awaiting metadata.
-            [self finishDeletion:failed->handle error:failed->error];
+        auto *saved = lt::alert_cast<lt::save_resume_data_alert>(alert);
+        auto *failed = lt::alert_cast<lt::save_resume_data_failed_alert>(alert);
+        if (!saved && !failed) continue;
+        for (auto &[key, transfer] : _transfers) {
+            if (transfer.handle != (saved ? saved->handle : failed->handle)) continue;
+            if (saved) [self writeResume:saved->params forTransfer:transfer];
+            else [self recordFailure:string(failed->error.message()) forTransfer:transfer];
+            break;
         }
     }
+    [self finishDeletions];
 }
 
 - (NSData *)snapshots {
@@ -288,48 +414,56 @@ static int removeEmptyFolders(const PendingDeletion &deletion) {
     [self drainAlerts];
     NSMutableArray *rows = [NSMutableArray array];
     for (auto &[key, transfer] : _transfers) {
-        auto s = transfer.handle.status();
+        if (transfer.pendingMagnet && transfer.metadataError.empty()) [self resolveMagnet:transfer];
+        auto s = transfer.status();
 
         // Enforce a stop rather than libtorrent's queue-priority ratio setting.
-        if (!transfer.ratioStopped && [TorrentBridge shouldStopComplete:s.is_seeding uploaded:s.all_time_upload downloaded:s.all_time_download]) {
+        if (!transfer.pendingMagnet && !transfer.ratioStopped && [TorrentBridge shouldStopComplete:s.is_seeding
+                uploaded:transfer.uploaded.lifetime downloaded:transfer.downloaded.lifetime]) {
             transfer.ratioStopped = true;
             transfer.handle.unset_flags(lt::torrent_flags::auto_managed);
             transfer.handle.pause();
         }
 
         BOOL paused = bool(s.flags & lt::torrent_flags::paused);
-        auto health = transfer.health(s, now);
+        auto health = transfer.pendingMagnet ? DownloadHealth{} : transfer.health(s, now);
+        NSString *error = !transfer.metadataError.empty() ? string(transfer.metadataError)
+            : s.errc ? string(s.errc.message()) : @"";
         NSString *state = transfer.ratioStopped ? @"Complete — ratio reached"
-            : s.errc ? @"Error" : paused ? @"Paused" : s.is_seeding ? @"Seeding"
+            : error.length ? @"Error" : paused ? @"Paused" : s.is_seeding ? @"Seeding"
             : s.state == lt::torrent_status::checking_files || s.state == lt::torrent_status::checking_resume_data
                 ? @"Checking" : !s.has_metadata ? @"Fetching metadata" : health.stalled ? @"Stalled" : @"Downloading";
         [rows addObject:@{@"id":string(key), @"name":string(s.name), @"progress":@(s.progress),
-            @"downloaded":@(s.all_time_download), @"uploaded":@(s.all_time_upload),
+            @"downloaded":@(transfer.downloaded.lifetime), @"uploaded":@(transfer.uploaded.lifetime),
             @"downloadRate":@(s.download_payload_rate), @"uploadRate":@(s.upload_payload_rate),
             @"total":@(s.total_wanted), @"status":state, @"paused":@(paused),
             @"unavailablePieces":@(health.unavailablePieces),
-            @"ratioStopped":@(transfer.ratioStopped), @"error":s.errc ? string(s.errc.message()) : @""}];
+            @"ratioStopped":@(transfer.ratioStopped), @"error":error}];
     }
 
+    if (_metadataSession && _metadataSession->get_torrents().empty()) _metadataSession.reset();
     return [NSJSONSerialization dataWithJSONObject:rows options:0 error:nil];
 }
 
 - (void)setPaused:(BOOL)paused identifier:(NSString *)identifier {
     auto it = _transfers.find(identifier.UTF8String);
-    if (it == _transfers.end() || it->second.ratioStopped) return;
+    if (it == _transfers.end() || it->second.ratioStopped || !it->second.metadataError.empty()) return;
     it->second.resetTimers();
+    it->second.status();
     if (paused) it->second.handle.pause(); else it->second.handle.resume();
 }
 
 - (void)remove:(NSString *)identifier deleteFiles:(BOOL)deleteFiles {
     auto it = _transfers.find(identifier.UTF8String);
     if (it == _transfers.end()) return;
+    auto &transfer = it->second;
     if (deleteFiles) {
         // A reimport can have the same hash but a different handle and folder.
-        _pendingFolderRemovals.emplace(it->second.handle,
-            PendingDeletion{it->second.destination, it->second.handle.torrent_file()});
+        _pendingDeletions.push_back({transfer.handle, transfer.destination,
+            transfer.pendingMagnet ? nullptr : transfer.handle.torrent_file()});
     }
-    _session->remove_torrent(it->second.handle, deleteFiles ? lt::session::delete_files : lt::remove_flags_t{});
+    auto &session = transfer.pendingMagnet ? _metadataSession : _session;
+    session->remove_torrent(transfer.handle);
     _transfers.erase(it);
 }
 
@@ -348,25 +482,59 @@ static int removeEmptyFolders(const PendingDeletion &deletion) {
     if (it != _transfers.end())
         it->second.handle.connect_peer(lt::tcp::endpoint(lt::make_address("127.0.0.1"), port));
 }
+
+// An unchanged conditional save produces a real save_resume_data_failed_alert.
+- (void)requestUnchangedCheckpoint:(NSString *)identifier {
+    auto it = _transfers.find(identifier.UTF8String);
+    if (it == _transfers.end()) return;
+    auto handle = it->second.handle;
+    handle.save_resume_data(lt::torrent_handle::save_info_dict);
+    handle.save_resume_data(lt::torrent_handle::if_metadata_changed);
+}
 #endif
 
 - (void)checkpoint {
-    for (auto &[key, transfer] : _transfers)
-        transfer.handle.save_resume_data(lt::torrent_handle::save_info_dict);
+    for (auto &[key, transfer] : _transfers) {
+        if (transfer.pendingMagnet) continue;
+        try {
+            transfer.handle.save_resume_data(lt::torrent_handle::save_info_dict);
+        } catch (const std::exception &e) {
+            [self recordFailure:string(e.what()) forTransfer:transfer];
+        }
+    }
     [self drainAlerts];
 }
 
-- (void)shutdown {
+- (NSString *)takeCheckpointFailures {
+    if (!_checkpointFailures.count) return nil;
+    NSString *failures = [_checkpointFailures componentsJoinedByString:@"\n"];
+    [_checkpointFailures removeAllObjects];
+    return failures;
+}
+
+- (NSString *)checkpointForShutdown {
+    for (auto &[key, transfer] : _transfers) transfer.status();
     _session->pause();
-    [self checkpoint];
-
-    // Give disk workers time to deliver their final resume data before termination.
-    for (int i = 0; i < 20; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        [self drainAlerts];
+    if (_metadataSession) _metadataSession->pause();
+    // A fresh, synchronous save supersedes outstanding periodic saves. Keep
+    // the sessions paused and available until the user accepts or retries.
+    [_checkpointFailures removeAllObjects];
+    for (auto &[key, transfer] : _transfers) {
+        if (transfer.pendingMagnet) continue;
+        try {
+            auto params = transfer.handle.get_resume_data(lt::torrent_handle::save_info_dict);
+            [self writeResume:params forTransfer:transfer];
+        } catch (const std::exception &e) {
+            [self recordFailure:string(e.what()) forTransfer:transfer];
+        }
     }
+    return [self takeCheckpointFailures];
+}
 
+- (void)close {
+    _metadataSession.reset();
     _session.reset();
+    [self finishDeletions];
 }
 
 @end

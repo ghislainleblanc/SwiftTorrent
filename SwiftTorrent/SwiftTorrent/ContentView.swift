@@ -97,9 +97,13 @@ private struct TransferRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Image(systemName: transfer.ratioStopped ? "checkmark.circle.fill" : "arrow.down.circle")
-                    .foregroundStyle(transfer.ratioStopped ? Color.green : Color.accentColor)
-                    .accessibilityHidden(true)
+                if transfer.recoveryHint != nil {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                } else {
+                    Image(systemName: transfer.ratioStopped ? "checkmark.circle.fill" : "arrow.down.circle")
+                        .foregroundStyle(transfer.ratioStopped ? Color.green : Color.accentColor)
+                        .accessibilityHidden(true)
+                }
                 Text(transfer.name).font(.headline).lineLimit(2)
                 Spacer()
                 if transfer.status == "Stalled" {
@@ -115,7 +119,7 @@ private struct TransferRow: View {
                     Task { await store.toggle(transfer) }
                 }
                 .labelStyle(.iconOnly)
-                .disabled(transfer.ratioStopped)
+                .disabled(transfer.ratioStopped || transfer.recoveryHint != nil)
 
                 Menu {
                     Button("Reveal in Finder", systemImage: "folder") {
@@ -133,36 +137,17 @@ private struct TransferRow: View {
                     Button("Remove and Delete Files…", systemImage: "trash", role: .destructive) {
                         confirmingDeletion = true
                     }
+                    .disabled(transfer.recoveryHint != nil)
                 } label: { Image(systemName: "ellipsis.circle") }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
                 .accessibilityLabel("Transfer actions")
             }
 
-            ProgressView(value: min(max(transfer.progress, 0), 1))
-                .accessibilityLabel("Download progress")
-            HStack {
-                Text(transfer.total.formatted(.byteCount(style: .file)))
-                Text(transfer.progress, format: .percent.precision(.fractionLength(1)))
-                Spacer()
-                Label("\(transfer.downloadRate.formatted(.byteCount(style: .file)))/s", systemImage: "arrow.down")
-                Label("\(transfer.uploadRate.formatted(.byteCount(style: .file)))/s", systemImage: "arrow.up")
-            }
-            HStack {
-                Text("Downloaded \(transfer.downloaded.formatted(.byteCount(style: .file)))")
-                Text("Uploaded \(transfer.uploaded.formatted(.byteCount(style: .file)))")
-                Spacer()
-                Text("Ratio \(transfer.downloaded > 0 ? Double(transfer.uploaded) / Double(transfer.downloaded) : 0, format: .number.precision(.fractionLength(2))) / 1.00")
-            }
-
-            if transfer.unavailablePieces > 0 {
-                Label {
-                    Text("^[\(transfer.unavailablePieces) piece](inflect: true) missing. This download is unlikely to finish with the current peers.")
-                        .fixedSize(horizontal: false, vertical: true)
-                } icon: {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                }
-                .help("Swift Torrent will keep looking for peers that have the missing pieces.")
+            if let hint = transfer.recoveryHint {
+                Text(hint)
+            } else {
+                progress
             }
 
             if !transfer.error.isEmpty {
@@ -179,6 +164,34 @@ private struct TransferRow: View {
             }
         } message: {
             Text("This removes “\(transfer.name)” from the list and permanently deletes its downloaded files. Swift Torrent also removes the download folder if it’s empty.")
+        }
+    }
+
+    @ViewBuilder private var progress: some View {
+        ProgressView(value: min(max(transfer.progress, 0), 1))
+            .accessibilityLabel("Download progress")
+        HStack {
+            Text(transfer.total.formatted(.byteCount(style: .file)))
+            Text(transfer.progress, format: .percent.precision(.fractionLength(1)))
+            Spacer()
+            Label("\(transfer.downloadRate.formatted(.byteCount(style: .file)))/s", systemImage: "arrow.down")
+            Label("\(transfer.uploadRate.formatted(.byteCount(style: .file)))/s", systemImage: "arrow.up")
+        }
+        HStack {
+            Text("Downloaded \(transfer.downloaded.formatted(.byteCount(style: .file)))")
+            Text("Uploaded \(transfer.uploaded.formatted(.byteCount(style: .file)))")
+            Spacer()
+            Text("Ratio \(transfer.downloaded > 0 ? Double(transfer.uploaded) / Double(transfer.downloaded) : 0, format: .number.precision(.fractionLength(2))) / 1.00")
+        }
+
+        if transfer.unavailablePieces > 0 {
+            Label {
+                Text("^[\(transfer.unavailablePieces) piece](inflect: true) missing. This download is unlikely to finish with the current peers.")
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+            .help("Swift Torrent will keep looking for peers that have the missing pieces.")
         }
     }
 }

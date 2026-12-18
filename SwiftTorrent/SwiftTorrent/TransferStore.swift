@@ -14,8 +14,12 @@ final class TransferStore {
 
     func run() async {
         do { try await engine.restore() }
-        catch { errorMessage = error.localizedDescription }
+        catch {
+            errorMessage = error.localizedDescription
+            if case TransferFailure.manifestUnavailable = error { return }
+        }
 
+        guard !Task.isCancelled else { return }
         isReady = true
 
         // Finder can deliver files before saved transfers have finished restoring.
@@ -70,8 +74,18 @@ final class TransferStore {
 
     func destination(_ id: String) async -> URL? { await engine.destination(for: id) }
 
-    func shutdown() async {
-        do { try await engine.shutdown() }
-        catch { errorMessage = error.localizedDescription }
+    func shutdown(shouldRetry: (String) -> Bool) async {
+        isReady = false
+        while true {
+            do {
+                try await engine.shutdown()
+                return
+            } catch {
+                if !shouldRetry(error.localizedDescription) {
+                    await engine.quitWithoutSaving()
+                    return
+                }
+            }
+        }
     }
 }

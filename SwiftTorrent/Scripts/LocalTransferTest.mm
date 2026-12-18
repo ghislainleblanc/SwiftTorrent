@@ -3,6 +3,8 @@
 #include <libtorrent/create_torrent.hpp>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/bencode.hpp>
+#include <libtorrent/hex.hpp>
+#include <libtorrent/write_resume_data.hpp>
 #include <libtorrent/torrent_handle.hpp>
 #include <libtorrent/torrent_status.hpp>
 #include <fstream>
@@ -10,12 +12,20 @@
 
 @interface TorrentBridge (IntegrationTesting)
 - (void)connectLocalPeer:(NSString *)identifier port:(int)port;
+- (void)requestUnchangedCheckpoint:(NSString *)identifier;
 - (NSData *)snapshotsAt:(std::chrono::steady_clock::time_point)now;
 @end
 
 static NSDictionary *snapshot(TorrentBridge *bridge, std::chrono::steady_clock::time_point now) {
     NSArray *rows = [NSJSONSerialization JSONObjectWithData:[bridge snapshotsAt:now] options:0 error:nil];
     return rows.firstObject;
+}
+
+static bool shutdownBridge(TorrentBridge *bridge) {
+    NSString *failure = [bridge checkpointForShutdown];
+    [bridge close];
+    if (failure) NSLog(@"Checkpoint failed: %@", failure);
+    return failure == nil;
 }
 
 static bool checkStall(TorrentBridge *bridge, NSString *identifier) {
@@ -33,6 +43,89 @@ static bool checkStall(TorrentBridge *bridge, NSString *identifier) {
     return [statusAt(90) isEqual:@"Downloading"] && [statusAt(119) isEqual:@"Downloading"]
         && [statusAt(120) isEqual:@"Stalled"]
         && [snapshot(bridge, start + std::chrono::seconds(150))[@"unavailablePieces"] intValue] == 0;
+}
+
+static bool checkMagnet(libtorrent::session &seedSession, NSString *root, bool withLink) {
+    namespace lt = libtorrent;
+    auto files = NSFileManager.defaultManager;
+    NSString *base = [root stringByAppendingPathComponent:withLink ? @"linked" : @"regular"];
+    NSString *seed = [base stringByAppendingPathComponent:@"seed"];
+    NSString *download = [base stringByAppendingPathComponent:@"download"];
+    NSString *resume = [base stringByAppendingPathComponent:@"resume"];
+    [files createDirectoryAtPath:[seed stringByAppendingPathComponent:@"book"]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    [files createDirectoryAtPath:download withIntermediateDirectories:YES attributes:nil error:nil];
+    NSData *payload = [NSMutableData dataWithLength:65536];
+    [payload writeToFile:[seed stringByAppendingPathComponent:@"book/file"] atomically:YES];
+    std::vector<lt::create_file_entry> entries{lt::create_file_entry("book/file", payload.length)};
+    if (withLink) entries.emplace_back("book/link", 0, lt::file_storage::flag_symlink, 0, "file");
+    // The valid magnet supplies only the v1 hash of a hybrid torrent.
+    lt::create_torrent torrent(entries, 16384, withLink
+        ? lt::create_torrent::symlinks | lt::create_torrent::v1_only : lt::create_flags_t{});
+    lt::set_piece_hashes(torrent, seed.UTF8String);
+    std::vector<char> encoded;
+    lt::bencode(std::back_inserter(encoded), torrent.generate());
+    auto params = lt::load_torrent_buffer(encoded);
+    params.save_path = seed.UTF8String;
+    params.flags &= ~(lt::torrent_flags::paused | lt::torrent_flags::auto_managed);
+    auto seedHandle = seedSession.add_torrent(params);
+    auto hash = params.ti->info_hashes().v1;
+    auto uri = "magnet:?xt=urn:btih:" + lt::aux::to_hex({hash.data(), hash.size()});
+    NSData *magnet = [NSData dataWithBytes:uri.data() length:uri.size()];
+    TorrentBridge *bridge = [[TorrentBridge alloc] initWithLocalOnly:YES];
+    NSError *error = nil;
+    NSString *identifier = [bridge add:magnet destination:download resumePath:resume
+        paused:NO uploaded:0 downloaded:0 error:&error];
+    NSDictionary *row = nil;
+    for (int i = 0; identifier && i < 200; ++i) {
+        if (i % 20 == 0) [bridge connectLocalPeer:identifier port:seedSession.listen_port()];
+        row = snapshot(bridge, std::chrono::steady_clock::now());
+        if ([row[@"error"] length] || [row[@"status"] isEqual:@"Seeding"]) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    // Quit on the first completed snapshot, before the next lifetime stats tick.
+    if (!shutdownBridge(bridge)) return false;
+    seedSession.remove_torrent(seedHandle);
+    bridge = [[TorrentBridge alloc] initWithLocalOnly:YES];
+    bool passed;
+    if (withLink) {
+        // A resume file from an earlier version must undergo the same checks.
+        params.info_hashes = params.ti->info_hashes();
+        auto bytes = lt::write_resume_data_buf(params);
+        [[NSData dataWithBytes:bytes.data() length:bytes.size()] writeToFile:resume atomically:YES];
+        auto restored = [bridge add:magnet destination:download resumePath:resume
+            paused:NO uploaded:0 downloaded:0 error:&error];
+        passed = [row[@"error"] containsString:@"Symbolic links"] && !restored
+            && [error.localizedDescription containsString:@"Symbolic links"]
+            && ![files fileExistsAtPath:[download stringByAppendingPathComponent:@"book"]];
+    } else {
+        if (!params.ti->info_hashes().has_v2()) return false;
+        // The same v1 with a conflicting v2 must not load the saved data.
+        auto mismatch = uri + "&xt=urn:btmh:1220" + std::string(64, '1');
+        auto other = [bridge add:[NSData dataWithBytes:mismatch.data() length:mismatch.size()]
+            destination:download resumePath:resume paused:YES uploaded:0 downloaded:0 error:&error];
+        auto pending = snapshot(bridge, std::chrono::steady_clock::now());
+        if (!other || [pending[@"downloaded"] longLongValue] != 0 || [pending[@"total"] longLongValue] != 0)
+            return false;
+        [bridge remove:other deleteFiles:NO];
+        // Supply only the matching upload count. The download count must come from disk.
+        auto restored = [bridge add:magnet destination:download resumePath:resume
+            paused:NO uploaded:payload.length downloaded:0 error:&error];
+        NSDictionary *current = nil;
+        for (int i = 0; restored && i < 100; ++i) {
+            current = snapshot(bridge, std::chrono::steady_clock::now());
+            if ([current[@"ratioStopped"] boolValue]) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        passed = [restored isEqual:identifier] && [row[@"downloaded"] unsignedLongLongValue] == payload.length
+            && [current[@"downloaded"] unsignedLongLongValue] == payload.length
+            && [current[@"ratioStopped"] boolValue]
+            && [[NSData dataWithContentsOfFile:[download stringByAppendingPathComponent:@"book/file"]] isEqual:payload];
+        if (!passed) NSLog(@"Restored magnet: %@", current);
+        if (restored) [bridge remove:restored deleteFiles:YES];
+    }
+    if (!passed) NSLog(@"Magnet check failed (link=%d): %@, %@", withLink, row, error);
+    return shutdownBridge(bridge) && passed && (withLink || ![files fileExistsAtPath:download]);
 }
 
 int main() {
@@ -106,7 +199,7 @@ int main() {
         NSData *expected = [NSData dataWithBytes:payload.data() length:payload.size()];
         bool passed = stallChecked && complete && [actual isEqualToData:expected];
         if (identifier) [bridge remove:identifier deleteFiles:NO];
-        [bridge shutdown];
+        passed &= shutdownBridge(bridge);
         passed = passed && [[NSData dataWithContentsOfFile:downloadedFile] isEqualToData:expected];
         // A verified download restored at 1:1 must pause even without resume data.
         bridge = [[TorrentBridge alloc] initWithLocalOnly:YES];
@@ -123,18 +216,33 @@ int main() {
         NSArray *stoppedRows = [NSJSONSerialization JSONObjectWithData:bridge.snapshots options:0 error:nil];
         passed = passed && ratioStopped && [stoppedRows.firstObject[@"ratioStopped"] boolValue];
 
+        if (identifier) [bridge requestUnchangedCheckpoint:identifier];
+        NSString *failure = nil;
+        for (int i = 0; !failure && i < 100; ++i) {
+            (void)bridge.snapshots;
+            failure = [bridge takeCheckpointFailures];
+            if (!failure) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (!failure) NSLog(@"Missing resume generation failure.");
+        passed = passed && failure && ![bridge takeCheckpointFailures]
+            && [snapshot(bridge, std::chrono::steady_clock::now())[@"ratioStopped"] boolValue];
+
         NSString *unrelated = [download stringByAppendingPathComponent:@"keep.txt"];
         BOOL wroteUnrelatedFile = [expected writeToFile:unrelated atomically:YES];
         if (identifier) [bridge remove:identifier deleteFiles:YES];
-        for (int i = 0; i < 100 && [files fileExistsAtPath:downloadedFile]; ++i)
+        for (int i = 0; i < 100 && [files fileExistsAtPath:downloadedFile]; ++i) {
+            (void)bridge.snapshots;
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
         NSArray *removedRows = [NSJSONSerialization JSONObjectWithData:bridge.snapshots options:0 error:nil];
         passed = passed && wroteUnrelatedFile && removedRows.count == 0
             && ![files fileExistsAtPath:downloadedFile] && [files fileExistsAtPath:unrelated];
-        [bridge shutdown];
+        passed &= shutdownBridge(bridge);
+        passed &= checkMagnet(session, root, true);
+        passed &= checkMagnet(session, root, false);
         [files removeItemAtPath:root error:nil];
         if (!passed) { NSLog(@"Local transfer failed: %@", error); return 1; }
-        NSLog(@"Local transfer passed: stall and missing piece warnings, payload, ratio stop and both removal options checked.");
+        NSLog(@"Local transfer passed: warnings, removal, hybrid restore, magnet validation, checkpoint failures and ratio stop.");
     }
     return 0;
 }
