@@ -47,6 +47,28 @@ python3 SwiftTorrent/Scripts/build_native.py --test-only
   and runs `Scripts/LocalTransferTest.mm` against the vendored libraries using
   loopback peers.
 
+## Review guidelines
+
+Review the full diff against the intended base, including tests and project
+settings. Trace changed behavior through callers and error paths. For a
+review-only request, report findings without editing files or bumping versions.
+
+- Prioritize data loss, crashes, privacy leaks, and transfer regressions.
+  Check that untrusted torrent paths cannot escape the destination, cleanup
+  never follows symlinks, and deletion failures reach the UI.
+- Check actor isolation and task cancellation during restore, polling, and
+  shutdown. Verify that checkpoint errors leave polling and ratio enforcement
+  active. Check that bridge JSON still decodes into `TransferSnapshot`.
+- Check the transfer behavior below and the versioning rules above. Look for
+  regression tests that would fail before a fix. Run the relevant checks
+  from **Build and test** when feasible.
+
+List findings in descending order of severity. For each, cite the changed
+file and line, describe the triggering scenario and impact, and suggest a
+fix or regression test. Skip speculative issues and style preferences.
+If there are no actionable findings, say so. Summarize checks run and any
+remaining coverage gaps.
+
 ## Where to make changes
 
 App sources live in `SwiftTorrent/SwiftTorrent/`. Match the existing four-space
